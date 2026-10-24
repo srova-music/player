@@ -89,10 +89,23 @@ def test_g1_qobuz_full_reads_stay_on_q7c_and_are_hard_bounded():
     source = fn("fetchAllQobuzLibraryItems")
 
     assert "qobuzCatalogUrl(" in source
-    assert "QOBUZ_WALL_PAGE_LIMIT" in source
+    # Full-library pagination is independent of source-wall pagination.
+    assert "QOBUZ_LIBRARY_FULL_PAGE_LIMIT" in source
+    assert "var limit = QOBUZ_LIBRARY_FULL_PAGE_LIMIT;" in source
+    assert "qobuzCatalogUrl(spec, pageOffset, limit)" in source
+
+    url_builder = fn("qobuzCatalogUrl")
+    assert "QOBUZ_WALL_PAGE_LIMIT" in url_builder
+    assert "pageLimit === undefined" in url_builder
     assert "QOBUZ_LIBRARY_FULL_MAX_PAGES" in source
     assert "pageCount" in source
-    assert "expectedTotal" in source
+    # W15 validates declared totals through fetchPage's
+    # confirmedTotal parameter rather than expectedTotal.
+    assert "confirmedTotal" in source
+    assert re.search(
+        r"function\s+fetchPage\(pageOffset,\s*confirmedTotal\)",
+        source,
+    )
 
     for forbidden in (
         "qobuz.com/api",
@@ -173,7 +186,17 @@ def test_g1_qobuz_track_wall_sets_quality_and_uses_locked_menu():
     assert "qobuzLibraryQualityDataValue(" in renderer
     assert "showQobuzTrackArtworkMenu(" in renderer
 
-    assert '"My Tracks"' in view
+    assert '"Qobuz My Tracks"' in view
+    assert re.search(
+        r'setCurrentStreamingProvider\(\s*"qobuz"\s*\)',
+        view,
+    )
+    assert re.search(
+        r'showView\(\s*"mysongs"\s*\)',
+        view,
+    )
+    assert '"Qobuz My Tracks"' in fn("syncStreamingLibraryHeadings")
+    assert "syncStreamingLibraryHeadings()" in fn("showView")
     assert 'qobuzLibrarySpecByKey(' in view
     assert '"my-tracks"' in view
     assert 'adaptQobuzWallItem(' in view
@@ -213,7 +236,11 @@ def test_g1_existing_tidal_song_renderer_is_not_providerized():
 def test_g1_tidal_my_songs_only_restores_shared_title():
     source = fn("showMySongs")
 
-    assert '"My Songs"' in source
+    assert '"TIDAL My Songs"' in source
+    assert 'setCurrentStreamingProvider("tidal")' in source
+    assert 'showView("mysongs")' in source
+    assert '"TIDAL My Songs"' in fn("syncStreamingLibraryHeadings")
+    assert "syncStreamingLibraryHeadings()" in fn("showView")
     assert '"/tidal/mysongs"' in source
     assert "renderSongsList(" in source
 

@@ -144,7 +144,10 @@ class SpotifyOrchestrator:
                         # Set this before the call: start_private_graph() may
                         # partially create runtime state and then raise.
                         endpoint_start_attempted = True
-                        self._runtime_supervisor.start_private_graph()
+                        self._runtime_supervisor.start_private_graph(
+                            card_number=self._card_number,
+                            device_number=self._device_number_value,
+                        )
                         environment = (
                             self._runtime_supervisor.private_environment()
                         )
@@ -554,6 +557,33 @@ class SpotifyOrchestrator:
         elif state is not SpotifyLifecycle.UNSAFE_ERROR:
             self._coordinator.mark_unsafe_error()
         self._phase = "unsafe_error"
+
+    def complete_verified_safe_recovery(
+        self, *, network_release_verified: bool
+    ) -> bool:
+        """Finish safe recovery only after lifecycle network withdrawal.
+
+        This does not bypass ownership verification or authorize playback.
+        """
+        with self._lock:
+            if network_release_verified is not True:
+                return False
+            if self._state_locked() is not SpotifyLifecycle.SAFE_ERROR:
+                return False
+            if not self._managed_endpoint_absent_locked():
+                return False
+            try:
+                pcm_free = self._pcm_verifier.is_free(
+                    card_number=self._card_number,
+                    device_number=self._device_number_value,
+                ) is True
+            except Exception:
+                return False
+            if not pcm_free:
+                return False
+            self._coordinator.disable()
+            self._phase = "disabled"
+            return True
 
     def _complete_recovery_to_disabled_locked(self) -> None:
         state = self._state_locked()

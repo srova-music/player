@@ -214,6 +214,29 @@ main() {
 
   install -m 0644 "$EXPORT_ROOT/version.txt" "$APP/version.txt"
 
+  # W24_ABOUT_ARM_GENERATE_BEGIN
+  # Historical V2.0 tags predate this feature. Only newer exported
+  # source revisions provide the generator and curated highlights.
+  if [ -f "$EXPORT_ROOT/tools/generate_about_release.py" ]; then
+    [ -s "$EXPORT_ROOT/CHANGELOG.md" ] || \
+      err "exported changelog missing for About release data"
+
+    python3 "$EXPORT_ROOT/tools/generate_about_release.py" \
+      --version "$VERSION" \
+      --changelog "$EXPORT_ROOT/CHANGELOG.md" \
+      --output "$APP/ui_web/about_release.json" || \
+      err "ARM64 About release generation failed"
+
+    python3 "$EXPORT_ROOT/tools/generate_about_release.py" \
+      --version "$VERSION" \
+      --changelog "$EXPORT_ROOT/CHANGELOG.md" \
+      --verify "$APP/ui_web/about_release.json" || \
+      err "ARM64 About release verification failed"
+  else
+    echo "Historical source tag: no About release generator"
+  fi
+  # W24_ABOUT_ARM_GENERATE_END
+
   mkdir -p "$APP/$RUST_RUNTIME_RELEASE_DIR_REL"
   install -m 0644 "$local_rust_so" "$APP/$RUST_RUNTIME_SO_REL"
 

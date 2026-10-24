@@ -1,9 +1,73 @@
 # SROVA Changelog
 
+## 2.1 (`2.1-1`) — 2026-10-22
+
+Version 2.1 strengthens DAC availability, Spotify Connect integration,
+Qobuz navigation and everyday interface reliability. It retains the
+existing audio architecture and the permanent HTTP API port 8081.
+
+### About Highlights
+
+- Improved DAC hotplug recovery and selected-device availability.
+- Hardened Spotify Connect/Soloist lifecycle and DAC ownership recovery.
+- Improved Qobuz artist navigation and streaming-library presentation.
+- Viewport-aware context menus and refined Spotify Settings.
+- Enhanced About page with installed-version details and release highlights.
+- Restored the Radio Stop control in Now Playing.
+
+### Improved
+
+- DAC hotplug identity handling, recovery and player-bar availability
+- Spotify/Soloist endpoint lifecycle, audio ownership and recovery
+- Qobuz artist navigation from Now Playing and the player bar
+- Qobuz library loading, placeholders and provider-aware headings
+- context-menu positioning, viewport handling and dismissal behaviour
+- Spotify Settings information and presentation
+- About page layout, installed-version identification and release notes
+- Internet Radio Stop control presentation in Now Playing
+
+### Packaging
+
+- Debian package version 2.1-1
+- installed runtime root remains /opt/srova
+- persistent configuration and credentials remain under /var/lib/srova
+- permanent HTTP API port remains 8081
+- About release highlights are generated from this changelog and
+  validated during package assembly
+- AMD64 and ARM64 packaging and hardware acceptance are performed
+  separately before release approval
+
+### Known limitations and deferred work
+
+- Desktop USB DAC mixer isolation for the FiiO K11 R2R is deferred
+  to V2.2.
+- The previously observed Qobuz album-library discrepancy of
+  1,700 declared versus 1,699 returned remains under observation.
+- The inherited Python regression failure remains separately
+  identified until independently resolved; it is not counted as
+  a V2.1 packaging pass.
+- Additional unfinished application-development items are deferred
+  to V2.2.
+
+### Release engineering
+
+- V2.1 release-candidate metadata prepared on 2026-10-22
+- public GitHub, APT and website publication are outside this
+  packaging-engineering stage
+
 ## 2.0 (`2.0-1`) — 2026-09-25
 
 Version 2.0 adds Qobuz as a full online provider alongside TIDAL and expands
 SROVA's provider-aware playback, navigation and recommendation model.
+
+
+### About Highlights
+
+- Full Qobuz integration alongside TIDAL.
+- Optional Spotify Connect integration through Soloist.
+- Provider-aware Radio, Infinite Play and Auto-Mix.
+- Unified provider-aware search, discovery and navigation.
+- Playback, DAC selection and interface refinements.
 
 ### Added
 

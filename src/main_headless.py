@@ -16448,11 +16448,15 @@ class ControlHandler(BaseHTTPRequestHandler):
                 elif file_path.endswith(".css"):         mime = "text/css"
                 elif file_path.endswith(".js"):          mime = "application/javascript"
                 elif file_path.endswith(".webmanifest"): mime = "application/manifest+json"
+                elif file_path.endswith(".json"):         mime = "application/json"
                 elif file_path.endswith(".png"):         mime = "image/png"
                 elif file_path.endswith(".svg"):         mime = "image/svg+xml"
                 elif file_path.endswith(".ico"):         mime = "image/x-icon"
                 else:                                    mime = "application/octet-stream"
                 self.send_header("Content-Type", mime)
+                if static_path == "/ui_web/about_release.json":
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(data)
             else:
@@ -18602,7 +18606,12 @@ class ControlHandler(BaseHTTPRequestHandler):
                 return
             _cancel_idle_release()
             cancel_scrobble()
-            self._send_json({"result": "released"})
+            # GLib performs the output switch asynchronously.
+            # This response confirms scheduling, not PCM release.
+            self._send_json({
+                "result": "released",
+                "completion": "scheduled",
+            })
             return
 
         # -- DAC: manual exclusive-mode grab -----------------------------------
@@ -18626,7 +18635,12 @@ class ControlHandler(BaseHTTPRequestHandler):
                 return False
             GLib.idle_add(_grab)
             logger.info("DAC exclusive mode requested by user")
-            self._send_json({"result": "ok"})
+            # A second ownership check and the actual output claim
+            # occur later in the GLib callback. Neither is yet verified.
+            self._send_json({
+                "result": "ok",
+                "completion": "scheduled",
+            })
             return
 
         if self.path.startswith("/tidal/play/"):

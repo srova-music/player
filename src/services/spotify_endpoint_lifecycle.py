@@ -136,6 +136,27 @@ class SpotifyEndpointLifecycle:
                     if release_failed:
                         self._network_access.cleanup_stale()
                     changed = changed or network_changed
+
+                    # Recovery cannot become DISABLED until both the
+                    # network lease and the physical endpoint are safe.
+                    # A failed release, even with stale cleanup, is not
+                    # sufficient authority for this transition.
+                    if (
+                        not release_failed
+                        and not self._network_activation_failed
+                        and snapshot.get("coordinator_state") == "safe_error"
+                    ):
+                        network_status = self._network_access.status_snapshot()
+                        if (
+                            isinstance(network_status, dict)
+                            and network_status.get("lease_active") is False
+                        ):
+                            completed = (
+                                self._orchestrator.complete_verified_safe_recovery(
+                                    network_release_verified=True
+                                )
+                            )
+                            changed = bool(completed) or changed
                 return changed
             except Exception:
                 raise SpotifyEndpointLifecycleError(

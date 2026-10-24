@@ -1,0 +1,354 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SROVA W21 Corrected Browser Regression</title>
+</head>
+<body>
+<pre id="results">RUNNING</pre>
+<script>
+(async function () {
+"use strict";
+
+const functionSource = __W21_FUNCTION_SOURCE__;
+const menuCss = __W21_MENU_CSS__;
+const scenarios = [["desktop_center", 1280, 800, 450, 280, 3, 0, 0], ["desktop_top_left", 1280, 800, 2, 2, 3, 0, 0], ["desktop_top_right", 1280, 800, 1250, 2, 3, 0, 0], ["desktop_bottom_left", 1280, 800, 2, 745, 6, 0, 0], ["desktop_bottom_right", 1280, 800, 1250, 745, 6, 0, 0], ["desktop_right_edge", 1280, 800, 1240, 280, 3, 0, 0], ["mobile_portrait_bottom", 360, 640, 325, 575, 6, 0, 0], ["mobile_landscape_bottom", 640, 320, 595, 265, 6, 0, 0], ["short_viewport_long_menu", 400, 200, 330, 145, 12, 0, 0], ["vertically_scrolled", 700, 500, 150, 425, 6, 0, 600], ["horizontally_scrolled", 700, 500, 100, 200, 3, 800, 0], ["narrow_mobile", 240, 420, 210, 345, 6, 0, 0], ["tiny_viewport", 175, 150, 150, 105, 8, 0, 0], ["desktop_left_edge", 1280, 800, 0, 300, 3, 0, 0], ["desktop_top_edge", 1280, 800, 500, 0, 3, 0, 0]];
+const results = [];
+
+function buildFrame(tc) {
+    const [name, width, height, x, y, count, sx, sy] = tc;
+
+    const frame = document.createElement("iframe");
+    frame.style.width = width + "px";
+    frame.style.height = height + "px";
+    frame.style.border = "0";
+    frame.style.display = "block";
+    document.body.appendChild(frame);
+
+    const win = frame.contentWindow;
+    const doc = frame.contentDocument;
+
+    doc.open();
+    doc.write(
+        "<!doctype html><html><head><style>" +
+        ":root{" +
+        "--srova-surface:#222;" +
+        "--srova-border-s:#777;" +
+        "--srova-cream-dim:#eee;" +
+        "--srova-body:Arial;" +
+        "}" +
+        "body{margin:0;}" +
+        menuCss +
+        "</style></head><body></body></html>"
+    );
+    doc.close();
+
+    doc.body.style.width =
+        Math.max(width, sx + width + 100) + "px";
+
+    doc.body.style.height =
+        Math.max(
+            height,
+            sy + height + 100,
+            name === "anchor_scroll_dismiss" ? 1500 : 0
+        ) + "px";
+
+    const anchor = doc.createElement("button");
+    anchor.textContent = "Open menu";
+    anchor.style.position = "absolute";
+    anchor.style.left = (sx + x) + "px";
+    anchor.style.top = (sy + y) + "px";
+    anchor.style.width = "20px";
+    anchor.style.height = "20px";
+    doc.body.appendChild(anchor);
+
+    win.scrollTo(sx, sy);
+
+    /*
+     * Chrome --dump-dom with virtual time does not deliver
+     * animation frames in this test environment.
+     *
+     * Provide deterministic frame scheduling for the test.
+     * DOM layout, CSS and geometry remain Chrome-native.
+     */
+    const scheduledFrames = new Map();
+    let nextAnimationId = 0;
+
+    win.requestAnimationFrame = function(callback) {
+        const id = ++nextAnimationId;
+        scheduledFrames.set(id, callback);
+        return id;
+    };
+
+    win.cancelAnimationFrame = function(id) {
+        scheduledFrames.delete(id);
+    };
+
+    win.__flushAnimationFrames = function() {
+        const pending = Array.from(
+            scheduledFrames.values()
+        );
+
+        scheduledFrames.clear();
+
+        for (const callback of pending) {
+            callback(win.performance.now());
+        }
+    };
+
+    win.eval(
+        "var activePopover = null;\n" +
+        functionSource
+    );
+
+    const menu = doc.createElement("div");
+    menu.className = "queuePopover";
+
+    for (let i = 0; i < count; i++) {
+        const btn = doc.createElement("button");
+        btn.className = "queuePopoverBtn";
+        btn.textContent = "Menu action " + (i + 1);
+        menu.appendChild(btn);
+    }
+
+    win.positionQueuePopover(anchor, menu);
+
+    return {name, frame, win, doc, anchor, menu};
+}
+
+function inspect(f) {
+    const {win, anchor, menu} = f;
+
+    const rect = menu.getBoundingClientRect();
+    const ar = anchor.getBoundingClientRect();
+    const style = win.getComputedStyle(menu);
+    const vv = win.visualViewport;
+
+    const viewLeft = vv ? vv.offsetLeft : 0;
+    const viewTop = vv ? vv.offsetTop : 0;
+    const viewRight = viewLeft + (vv ? vv.width : win.innerWidth);
+    const viewBottom = viewTop + (vv ? vv.height : win.innerHeight);
+
+    const bounded =
+        rect.left >= viewLeft + 7 &&
+        rect.top >= viewTop + 7 &&
+        rect.right <= viewRight - 7 &&
+        rect.bottom <= viewBottom - 7;
+
+    const flipAbove =
+        rect.bottom <= ar.top - 3;
+
+    const below =
+        rect.top >= ar.bottom + 3;
+
+    const last = menu.lastElementChild;
+
+    menu.scrollTop = menu.scrollHeight;
+
+    const lastRect = last.getBoundingClientRect();
+    const current = menu.getBoundingClientRect();
+
+    const lastReachable =
+        lastRect.top >= current.top - 1 &&
+        lastRect.bottom <= current.bottom + 1 &&
+        lastRect.bottom <= viewBottom + 1;
+
+    const needsScroll =
+        menu.scrollHeight > menu.clientHeight + 1;
+
+    const scrollable =
+        !needsScroll ||
+        (
+            ["auto", "scroll"].includes(style.overflowY) &&
+            menu.scrollTop > 0
+        );
+
+    return {
+        viewport: [win.innerWidth, win.innerHeight],
+        scroll: [win.scrollX, win.scrollY],
+        rect: {
+            left: Math.round(rect.left),
+            top: Math.round(rect.top),
+            right: Math.round(rect.right),
+            bottom: Math.round(rect.bottom)
+        },
+        bounded,
+        flipAbove,
+        below,
+        lastReachable,
+        needsScroll,
+        scrollable,
+        position: style.position,
+        visible: style.visibility !== "hidden"
+    };
+}
+
+async function settle(win) {
+    // Deliver pending reposition requests deterministically.
+    win.__flushAnimationFrames();
+}
+
+try {
+    for (const tc of scenarios) {
+        const f = buildFrame(tc);
+        const outcome = inspect(f);
+
+        const pass =
+            outcome.bounded &&
+            outcome.lastReachable &&
+            outcome.scrollable &&
+            outcome.visible;
+
+        results.push({
+            test: f.name,
+            pass,
+            ...outcome
+        });
+
+        f.win.closeActivePopover();
+        f.frame.remove();
+    }
+
+    // Verify movement after the viewport becomes narrower.
+    {
+        const f = buildFrame([
+            "resize_reposition",
+            850, 640, 360, 460, 3, 0, 0
+        ]);
+
+        const before = inspect(f);
+
+        f.anchor.style.left = "350px";
+        f.anchor.style.top = "240px";
+
+        f.frame.style.width = "420px";
+        f.frame.style.height = "320px";
+
+        f.win.dispatchEvent(new f.win.Event("resize"));
+        await settle(f.win);
+
+        const after = inspect(f);
+
+        results.push({
+            test: "resize_reposition",
+            pass: before.bounded &&
+                  after.bounded &&
+                  after.lastReachable,
+            before,
+            after
+        });
+
+        f.win.closeActivePopover();
+        f.frame.remove();
+    }
+
+    // Verify scrolling an anchor completely out of view.
+    {
+        const f = buildFrame([
+            "anchor_scroll_dismiss",
+            700, 500, 180, 175, 3, 0, 0
+        ]);
+
+        const before = inspect(f);
+
+        f.win.scrollTo(0, 450);
+        f.win.dispatchEvent(new f.win.Event("scroll"));
+        await settle(f.win);
+
+        const dismissed =
+            !f.menu.isConnected &&
+            f.win.activePopover === null;
+
+        results.push({
+            test: "anchor_scroll_dismiss",
+            pass: before.bounded && dismissed,
+            dismissed
+        });
+
+        f.frame.remove();
+    }
+
+    // Verify existing action and explicit menu closure.
+    {
+        const f = buildFrame([
+            "menu_action_close",
+            360, 640, 325, 575, 6, 0, 0
+        ]);
+
+        let clicked = 0;
+        const button = f.menu.lastElementChild;
+
+        button.addEventListener("click", function(e) {
+            e.stopPropagation();
+            clicked += 1;
+            f.win.closeActivePopover();
+        });
+
+        f.menu.scrollTop = f.menu.scrollHeight;
+        button.click();
+
+        results.push({
+            test: "menu_action_close",
+            pass:
+                clicked === 1 &&
+                !f.menu.isConnected &&
+                f.win.activePopover === null,
+            clicked
+        });
+
+        f.frame.remove();
+    }
+
+    // Verify Escape dismissal and anchor focus restoration.
+    {
+        const f = buildFrame([
+            "escape_dismiss",
+            700, 500, 180, 175, 3, 0, 0
+        ]);
+
+        const event = new f.win.KeyboardEvent(
+            "keydown",
+            {key: "Escape", bubbles: true}
+        );
+
+        f.doc.dispatchEvent(event);
+
+        const dismissed =
+            !f.menu.isConnected &&
+            f.win.activePopover === null;
+
+        results.push({
+            test: "escape_dismiss",
+            pass: dismissed &&
+                  f.doc.activeElement === f.anchor,
+            dismissed,
+            focusReturned: f.doc.activeElement === f.anchor
+        });
+
+        f.frame.remove();
+    }
+
+    const failures = results.filter(x => !x.pass);
+
+    document.getElementById("results").textContent =
+        JSON.stringify({
+            status: "COMPLETE",
+            total: results.length,
+            passed: results.length - failures.length,
+            failed: failures.length,
+            results
+        });
+
+} catch (error) {
+    document.getElementById("results").textContent =
+        JSON.stringify({
+            status: "ERROR",
+            message: String(error),
+            stack: String(error.stack || ""),
+            results
+        });
+}
+})();
+</script>
+</body>
+</html>

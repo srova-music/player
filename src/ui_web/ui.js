@@ -40,7 +40,7 @@ var spotifyNativeBlockStopBusy = false;
 var spotifySettingsStatusSink = null;
 var SPOTIFY_NATIVE_BLOCK_POLL_INTERVAL_MS = 1000;
 var SPOTIFY_NATIVE_BLOCKED_MESSAGE =
-    "SROVA playback is unavailable while Spotify Connect is using the selected DAC.";
+    "SROVA playback is unavailable while Spotify Connect ownership or DAC recovery safety is being verified.";
 
 function setNativePlaybackBlockerStopBusy(busy) {
     spotifyNativeBlockStopBusy = !!busy;
@@ -982,6 +982,17 @@ var localAlbumDetailTechState = null;
 var qobuzAlbumCatalogTechState = null;
 var currentDacName = "";
 var currentDacLocked = true;
+var _dacStatusRevision = 0;
+
+// F3: physical availability is independent of saved DAC identity and ownership.
+var _dacStatusIdentity = "";
+var _dacAvailabilityIdentity = "";
+var _dacAvailabilityState = "unknown";
+var _dacAvailabilityGeneration = 0;
+var _dacAvailabilityInFlight = false;
+var _dacAvailabilityRefreshQueued = false;
+var _dacAvailabilityForceQueued = false;
+var _dacAvailabilityIntervalMs = 7000;
 var currentBitPerfect = false;
 var currentBitPerfectReason = "Bit Perfect Unconfirmed";
 
@@ -1771,21 +1782,163 @@ function _audioInfoClassForState() {
     return "audioInfoBox audioInfoOff";
 }
 
+function _dacOutputIdentity(s) {
+    return JSON.stringify([
+        String((s && s.dac_name) || ""),
+        String((s && s.alsa_driver) || ""),
+        String((s && s.alsa_device) || "")
+    ]);
+}
+
+function _dacAvailabilityVerified() {
+    return _dacAvailabilityState === "available" &&
+        _dacAvailabilityIdentity === _dacStatusIdentity &&
+        _dacStatusIdentity !== "";
+}
+
+// The player bar uses verified physical availability. Saved identity
+// and the existing Now Playing renderer remain independent.
+function _applyDacAvailabilityToPlayerBar() {
+    var verified = _dacAvailabilityVerified();
+    var name = verified ? currentDacName : "";
+
+    if (playerDacName) {
+        playerDacName.textContent = name ? name.toUpperCase() : "";
+        playerDacName.className = name ?
+            _audioInfoClassForState() :
+            "audioInfoBox audioInfoOff dacAvailabilityBlank";
+    }
+
+    if (!verified) {
+        var meta = document.getElementById("playerMeta");
+        if (meta) {
+            meta.textContent = "";
+            meta.className = "audioInfoBox audioInfoOff";
+        }
+    }
+}
+
 function syncDacNameDisplay() {
     var text = currentDacName || "";
     var cls = _audioInfoClassForState();
-    [playerDacName, nowPlayingDacName].forEach(function(el) {
-        if (!el) { return; }
-        el.textContent = text ? text.toUpperCase() : "";
-        el.className = cls;
-        if (!text) { el.classList.add("hidden"); }
-        else       { el.classList.remove("hidden"); }
+
+    // Preserve the accepted F2 Now Playing DAC presentation.
+    if (nowPlayingDacName) {
+        nowPlayingDacName.textContent = text ? text.toUpperCase() : "";
+        nowPlayingDacName.className = cls;
+        if (!text) { nowPlayingDacName.classList.add("hidden"); }
+        else { nowPlayingDacName.classList.remove("hidden"); }
+    }
+
+    _applyDacAvailabilityToPlayerBar();
+}
+
+function _dacAvailabilityUnknown(generation, identity) {
+    if (generation !== _dacAvailabilityGeneration ||
+        identity !== _dacStatusIdentity) {
+        return;
+    }
+
+    _dacAvailabilityState = "unknown";
+    _dacAvailabilityIdentity = identity;
+    _applyDacAvailabilityToPlayerBar();
+}
+
+function _dacAcceptAvailabilityOutput(data, generation, identity) {
+    if (generation !== _dacAvailabilityGeneration ||
+        identity !== _dacStatusIdentity || !identity) {
+        return false;
+    }
+
+    if (!data || _dacOutputIdentity(data) !== identity ||
+        typeof data.output_selected !== "boolean" ||
+        typeof data.device_available !== "boolean") {
+        _dacAvailabilityUnknown(generation, identity);
+        return false;
+    }
+
+    _dacAvailabilityIdentity = identity;
+    _dacAvailabilityState = data.output_selected === true ?
+        (data.device_available === true ? "available" : "unavailable") :
+        "unavailable";
+
+    syncDacNameDisplay();
+    return true;
+}
+
+function _dacAudioSettingsVisible() {
+    return !!(settingsView &&
+        settingsView.style.display !== "none" &&
+        currentSettingsTab === "audio" &&
+        document.hidden !== true);
+}
+
+function _refreshDacAvailability(force) {
+    if (document.hidden === true || !_dacStatusIdentity) {
+        return;
+    }
+
+    // Visible Audio Settings already performs discovery at three-second
+    // intervals. Reuse its output response rather than duplicate it.
+    if (!force && _dacAudioSettingsVisible()) {
+        return;
+    }
+
+    if (_dacAvailabilityInFlight) {
+        _dacAvailabilityRefreshQueued = true;
+        _dacAvailabilityForceQueued =
+            _dacAvailabilityForceQueued || !!force;
+        return;
+    }
+
+    var identity = _dacStatusIdentity;
+    var generation = ++_dacAvailabilityGeneration;
+    _dacAvailabilityInFlight = true;
+
+    fetchWithTimeout(
+        "/api/audio/output",
+        {cache: "no-store"},
+        4000
+    )
+    .then(function(response) {
+        if (!response.ok) {
+            throw new Error("DAC availability request failed");
+        }
+        return response.json();
+    })
+    .then(function(data) {
+        _dacAcceptAvailabilityOutput(data, generation, identity);
+    })
+    .catch(function() {
+        _dacAvailabilityUnknown(generation, identity);
+    })
+    .then(function() {
+        _dacAvailabilityInFlight = false;
+
+        if (_dacAvailabilityRefreshQueued) {
+            var queuedForce = _dacAvailabilityForceQueued;
+            _dacAvailabilityRefreshQueued = false;
+            _dacAvailabilityForceQueued = false;
+            _refreshDacAvailability(queuedForce);
+        }
     });
 }
 
 function updateDacStateFromStatus(s) {
+    _dacStatusRevision += 1;
     currentDacName = _dacDisplayName(s.dac_name, s.alsa_driver, s.alsa_device);
     currentDacLocked = !!s.dac_locked;
+
+    var identity = _dacOutputIdentity(s);
+
+    if (identity !== _dacStatusIdentity) {
+        _dacStatusIdentity = identity;
+        ++_dacAvailabilityGeneration;
+        _dacAvailabilityState = "unknown";
+        _dacAvailabilityIdentity = identity;
+        _refreshDacAvailability(false);
+    }
+
     syncDacNameDisplay();
 }
 
@@ -1850,6 +2003,40 @@ function openNowPlaying() {
     nowPlayingArt.src            = art;
     nowPlayingTrack.textContent  = title;
     nowPlayingArtist.textContent = artist;
+
+    // Rebind against the displayed track at the moment the overlay opens.
+    // A retained cloud /status snapshot must not own a new Local track.
+    var linkStatus = lastKnownPlaybackStatus || {};
+    var visibleTrackId = String(currentPlayingId || "");
+    var statusTrackId = String(
+        linkStatus.current_track_id || linkStatus.track_id || ""
+    );
+    var statusSource = String(linkStatus.source || "").toLowerCase();
+    if (
+        visibleTrackId.indexOf("local:") === 0 ||
+        (
+            playerBarActivePlaybackSource === "local" &&
+            !(
+                statusTrackId === visibleTrackId &&
+                (statusSource === "qobuz" || statusSource === "tidal")
+            )
+        )
+    ) {
+        linkStatus = {
+            source: "local",
+            current_track_id: visibleTrackId,
+            artist: artist,
+            cover: art
+        };
+    } else if (
+        !visibleTrackId ||
+        statusTrackId !== visibleTrackId ||
+        linkStatus.current_track_valid === false
+    ) {
+        linkStatus = {};
+    }
+    _updateNowPlayingArtistLink(linkStatus);
+
     nowPlayingFrom.textContent   = srcTitle;
     if (radioPlayingFromActive) { renderRadioPlayingFromPresentation(); }
     nowPlayingTotal.textContent  = total;
@@ -1879,7 +2066,7 @@ function closeNowPlaying() {
 
 function syncNowPlayingButtons() {
     if (!npBtnPlay) { return; }
-    _setPlayIconButton(npBtnPlay, playing);
+    _setPlayIconButton(npBtnPlay, playing, playerBarActivePlaybackSource === "radio");
     var repIcon = npBtnRepeat.querySelector(".material-icons");
     if (repeatMode === "one") {
         repIcon.textContent = "repeat_one";
@@ -2744,8 +2931,34 @@ function setHomeGatewayAppPanel(active) {
 
 // --- View switching ---
 
+function syncStreamingLibraryHeadings() {
+    var qobuz = currentStreamingProvider === "qobuz";
+
+    var albumTitle = myAlbumsView &&
+        myAlbumsView.querySelector(".libraryViewTitle");
+
+    var songsTitle = mySongsView &&
+        mySongsView.querySelector(".libraryViewTitle");
+
+    if (albumTitle) {
+        albumTitle.textContent = qobuz
+            ? "Qobuz My Albums"
+            : "TIDAL My Albums";
+    }
+
+    if (songsTitle) {
+        songsTitle.textContent = qobuz
+            ? "Qobuz My Tracks"
+            : "TIDAL My Songs";
+    }
+}
+
+
 function showView(name) {
     currentSrovaView = name;
+    if (name === "myalbums" || name === "mysongs") {
+        syncStreamingLibraryHeadings();
+    }
     if (name !== "home") {
         setHomeGatewayAppPanel(false);
         _cancelHomeSlotPolls();
@@ -3775,9 +3988,9 @@ function loadStreamingPlaylistDetail(
         currentViewTracks = tracks;
 
         if (!tracks.length) {
-            trackList.innerHTML =
-                '<div class="unavailableMsg">' +
-                'No tracks found.</div>';
+            renderPlaylistsState(
+                trackList, "empty", "No tracks found."
+            );
 
             renderAlbumQueueBtn([], "");
             resetAlbumDetailScroll();
@@ -3803,9 +4016,9 @@ function loadStreamingPlaylistDetail(
             err
         );
 
-        trackList.innerHTML =
-            '<div class="unavailableMsg">' +
-            'Could not load playlist.</div>';
+        renderPlaylistsState(
+            trackList, "error", "Could not load playlist."
+        );
 
         renderAlbumQueueBtn([], "");
     });
@@ -4166,6 +4379,55 @@ function spotifySettingsMessage(message, isError, target) {
     }
 }
 
+function formatSpotifySoloistDate(value, kind) {
+    if (typeof value !== "string") { return "Unavailable"; }
+
+    var match = kind === "build"
+        ? /^([0-9]{4})([0-9]{2})([0-9]{2})$/.exec(value)
+        : kind === "expires"
+            ? /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z$/.exec(value)
+            : null;
+
+    if (!match) { return "Unavailable"; }
+
+    var year = Number(match[1]);
+    var month = Number(match[2]);
+    var day = Number(match[3]);
+    var leap = year % 4 === 0 &&
+        (year % 100 !== 0 || year % 400 === 0);
+    var monthLengths = [
+        31, leap ? 29 : 28, 31, 30, 31, 30,
+        31, 31, 30, 31, 30, 31
+    ];
+
+    if (year < 1000 || year > 9999 ||
+        month < 1 || month > 12 ||
+        day < 1 || day > monthLengths[month - 1]) {
+        return "Unavailable";
+    }
+
+    var months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    ];
+
+    var result = String(day) + " " +
+        months[month - 1] + " " + String(year);
+
+    if (kind === "build") { return result; }
+
+    var hour = Number(match[4]);
+    var minute = Number(match[5]);
+    var second = Number(match[6]);
+
+    if (hour > 23 || minute > 59 || second > 59) {
+        return "Unavailable";
+    }
+
+    return result + ", " + match[4] + ":" +
+        match[5] + ":" + match[6] + " UTC";
+}
+
 function buildSpotifySettingsSection() {
     var sec = document.createElement("div");
     sec.className = "settingsSection spotifySettingsSection";
@@ -4241,6 +4503,15 @@ function buildSpotifySettingsSection() {
     keyState.className = "spotifySettingsKeyState";
     keyState.textContent = "Checking configuration…";
     keyCard.appendChild(keyState);
+    var keyReplaceActions = document.createElement("div");
+    keyReplaceActions.className = "spotifySettingsActions";
+    var keyReplaceBtn = document.createElement("button");
+    keyReplaceBtn.type = "button";
+    keyReplaceBtn.className = "settingsBtn spotifySettingsAction spotifyApiKeyReplaceBtn";
+    keyReplaceBtn.textContent = "Replace API Key";
+    keyReplaceBtn.setAttribute("aria-controls", "spotifyApiKeyInput");
+    keyReplaceActions.appendChild(keyReplaceBtn);
+    keyCard.appendChild(keyReplaceActions);
     var keyLabel = document.createElement("label");
     keyLabel.className = "settingsLabel";
     keyLabel.setAttribute("for", "spotifyApiKeyInput");
@@ -4264,6 +4535,11 @@ function buildSpotifySettingsSection() {
     keySaveBtn.className = "settingsBtn spotifySettingsAction spotifyApiKeySaveBtn";
     keySaveBtn.textContent = "Save API Key";
     keyActions.appendChild(keySaveBtn);
+    var keyCancelBtn = document.createElement("button");
+    keyCancelBtn.type = "button";
+    keyCancelBtn.className = "settingsBtn spotifySettingsAction spotifyApiKeyCancelBtn";
+    keyCancelBtn.textContent = "Cancel";
+    keyActions.appendChild(keyCancelBtn);
     keyCard.appendChild(keyActions);
     var keyFeedback = buildFeedback();
     keyCard.appendChild(keyFeedback);
@@ -4325,6 +4601,7 @@ function buildSpotifySettingsSection() {
     var spotifyArtifact = null;
     var controlBusy = false;
     var keyBusy = false;
+    var keyReplacementMode = false;
     var deviceBusy = false;
     var artifactBusy = false;
 
@@ -4364,8 +4641,28 @@ function buildSpotifySettingsSection() {
         );
         controlToggle.disabled = controlBusy || transient || !state ||
             (!enabled && (!canEnable || !endpointReady()));
-        keyInput.disabled = keyBusy;
-        keySaveBtn.disabled = keyBusy || !String(keyInput.value || "");
+        var keyKnown = !!(spotifyStatus &&
+            typeof spotifyStatus.key_configured === "boolean");
+        var keyConfigured = keyKnown &&
+            spotifyStatus.key_configured === true;
+        var keyEditorVisible = keyKnown &&
+            (!keyConfigured || keyReplacementMode);
+
+        keyLabel.hidden = !keyEditorVisible;
+        keyInput.hidden = !keyEditorVisible;
+        keyActions.hidden = !keyEditorVisible && !keyReplacementMode;
+        keyReplaceActions.hidden = !keyConfigured || keyReplacementMode;
+        keyCancelBtn.hidden = !keyReplacementMode;
+
+        keyLabel.textContent = keyConfigured
+            ? "Replacement API key" : "New API key";
+
+        keyReplaceBtn.disabled = keyBusy;
+        keyCancelBtn.disabled = keyBusy;
+        keyInput.disabled = keyBusy || !keyEditorVisible;
+        keySaveBtn.disabled = keyBusy || !keyEditorVisible ||
+            !String(keyInput.value || "");
+
         deviceInput.disabled = deviceBusy;
         deviceSaveBtn.disabled = deviceBusy || !String(deviceInput.value || "").trim();
         var notInstalled = spotifyArtifact && spotifyArtifact.installed !== true;
@@ -4385,6 +4682,17 @@ function buildSpotifySettingsSection() {
     function renderStatus(data) {
         syncSpotifyNativeBlockedFromStatus(data);
         spotifyStatus = data && typeof data === "object" ? data : null;
+
+        if (spotifyStatus && spotifyStatus.key_configured === true &&
+            !keyReplacementMode) {
+            keyInput.value = "";
+        }
+
+        if (spotifyStatus && spotifyStatus.key_configured === false &&
+            !keyBusy) {
+            keyReplacementMode = false;
+        }
+
         var state = spotifyStatus ? String(spotifyStatus.state || "") : "";
         var enabled = !!(spotifyStatus && spotifyStatus.enabled === true);
         statusValue.textContent = enabled && state === "disabled"
@@ -4401,9 +4709,12 @@ function buildSpotifySettingsSection() {
         } else {
             statusDetail.textContent = "Endpoint state is reported by SROVA.";
         }
-        keyState.textContent = spotifyStatus && spotifyStatus.key_configured === true
-            ? "API KEY: CONFIGURED"
-            : "API KEY: NOT CONFIGURED";
+        keyState.textContent = !spotifyStatus ||
+            typeof spotifyStatus.key_configured !== "boolean"
+            ? "API KEY: STATUS UNAVAILABLE"
+            : (spotifyStatus.key_configured === true
+                ? "API KEY: CONFIGURED"
+                : "API KEY: NOT CONFIGURED");
         updateControls();
     }
 
@@ -4473,8 +4784,10 @@ function buildSpotifySettingsSection() {
         }
         addArtifactDetail("Version", spotifyArtifact.version);
         addArtifactDetail("Architecture", spotifyArtifact.architecture);
-        addArtifactDetail("Build date", spotifyArtifact.build_date);
-        addArtifactDetail("Expires", spotifyArtifact.expires_at);
+        addArtifactDetail("Build date",
+            formatSpotifySoloistDate(spotifyArtifact.build_date, "build"));
+        addArtifactDetail("Expires",
+            formatSpotifySoloistDate(spotifyArtifact.expires_at, "expires"));
         artifactFeedback.textContent = SPOTIFY_ARTIFACT_STATUS_MESSAGES[
             String(spotifyArtifact.error_code || "")
         ] || "";
@@ -4502,9 +4815,40 @@ function buildSpotifySettingsSection() {
             });
     }
 
+    keyReplaceBtn.onclick = function() {
+        if (keyBusy || !spotifyStatus ||
+            spotifyStatus.key_configured !== true) {
+            return;
+        }
+
+        keyReplacementMode = true;
+        keyInput.value = "";
+        spotifySettingsMessage("", false, keyFeedback);
+        updateControls();
+        keyInput.focus();
+    };
+
+    keyCancelBtn.onclick = function() {
+        if (keyBusy) { return; }
+
+        keyInput.value = "";
+        keyReplacementMode = false;
+        spotifySettingsMessage("", false, keyFeedback);
+        updateControls();
+
+        if (!keyReplaceActions.hidden) {
+            keyReplaceBtn.focus();
+        }
+    };
+
     keySaveBtn.onclick = function() {
         var newApiKey = String(keyInput.value || "");
-        if (!newApiKey || keyBusy) { return; }
+        if (!newApiKey || keyBusy || !spotifyStatus ||
+            typeof spotifyStatus.key_configured !== "boolean" ||
+            (spotifyStatus.key_configured === true &&
+                !keyReplacementMode)) {
+            return;
+        }
         keyBusy = true;
         keySaveBtn.textContent = "Saving…";
         spotifySettingsMessage("", false, keyFeedback);
@@ -4523,6 +4867,7 @@ function buildSpotifySettingsSection() {
                     return null;
                 }
                 keyInput.value = "";
+                keyReplacementMode = false;
                 spotifySettingsMessage("API key configured.", false, keyFeedback);
                 return refreshStatus();
             })
@@ -4699,26 +5044,143 @@ function buildSpotifySettingsSection() {
     return sec;
 }
 
-function loadAboutVersion(versionEl) {
+// Locally packaged release notes generated from CHANGELOG.md.
+// Package and display identities must agree with /api/version.
+var SROVA_ABOUT_RELEASE_ASSET = "/ui_web/about_release.json";
+
+function renderAboutReleaseHighlights(container, payload, installed) {
+    if (!container) { return; }
+
+    while (container.firstChild) {
+        container.removeChild(container.firstChild);
+    }
+
+    var packageVersion = String(
+        installed && installed.package_version || ""
+    ).trim();
+
+    var displayVersion = String(
+        installed && installed.display_version || ""
+    ).trim();
+
+    var valid = !!(
+        payload &&
+        typeof payload === "object" &&
+        payload.schema === 1 &&
+        payload.package_version === packageVersion &&
+        payload.display_version === displayVersion &&
+        packageVersion &&
+        displayVersion &&
+        typeof payload.release_date === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(payload.release_date) &&
+        Array.isArray(payload.highlights) &&
+        payload.highlights.length >= 1 &&
+        payload.highlights.length <= 8 &&
+        payload.highlights.every(function(item) {
+            return typeof item === "string" &&
+                item.length > 0 &&
+                item.length <= 180 &&
+                item.trim() === item;
+        })
+    );
+
+    if (!valid) {
+        var unavailable = document.createElement("p");
+        unavailable.className = "settingsAboutReleaseUnavailable";
+        unavailable.textContent =
+            "Release highlights for this installed version are unavailable.";
+        container.appendChild(unavailable);
+        return;
+    }
+
+    var heading = document.createElement("div");
+    heading.className = "settingsAboutReleaseVersion";
+    heading.textContent =
+        "Version " + displayVersion + " — Selected highlights";
+    container.appendChild(heading);
+
+    var list = document.createElement("ul");
+    list.className = "settingsAboutHighlights";
+
+    payload.highlights.forEach(function(highlight) {
+        var item = document.createElement("li");
+        item.textContent = highlight;
+        list.appendChild(item);
+    });
+
+    container.appendChild(list);
+}
+
+function loadAboutVersion(versionEl, releaseEl, headingEl) {
     if (!versionEl || typeof fetch !== "function") { return; }
 
     fetch("/api/version?_=" + encodeURIComponent(String(Date.now())), {
         cache: "no-store"
     })
         .then(function(res) {
-            if (!res.ok) { throw new Error("Version information unavailable"); }
+            if (!res.ok) {
+                throw new Error("Version information unavailable");
+            }
             return res.json();
         })
         .then(function(data) {
-            var displayVersion = String(
-                data && data.display_version ? data.display_version : ""
-            ).trim();
-            if (displayVersion) {
-                versionEl.textContent = "Ver " + displayVersion;
+            var installed = {
+                package_version: String(
+                    data && data.package_version || ""
+                ).trim(),
+                display_version: String(
+                    data && data.display_version || ""
+                ).trim()
+            };
+
+            if (installed.display_version) {
+                versionEl.textContent =
+                    "Ver " + installed.display_version;
             }
+
+            if (headingEl &&
+                installed.package_version &&
+                installed.display_version &&
+                installed.package_version.toLowerCase() !== "unknown" &&
+                installed.display_version.toLowerCase() !== "unknown") {
+                headingEl.textContent =
+                    "About SROVA " + installed.display_version;
+            }
+
+            if (!releaseEl) { return; }
+
+            if (!installed.package_version ||
+                !installed.display_version) {
+                renderAboutReleaseHighlights(
+                    releaseEl, null, installed
+                );
+                return;
+            }
+
+            return fetch(
+                SROVA_ABOUT_RELEASE_ASSET + "?_=" +
+                encodeURIComponent(String(Date.now())),
+                {cache: "no-store"}
+            )
+                .then(function(res) {
+                    if (!res.ok) {
+                        throw new Error("Release asset unavailable");
+                    }
+                    return res.json();
+                })
+                .then(function(payload) {
+                    renderAboutReleaseHighlights(
+                        releaseEl, payload, installed
+                    );
+                })
+                .catch(function() {
+                    renderAboutReleaseHighlights(
+                        releaseEl, null, installed
+                    );
+                });
         })
         .catch(function() {
-            // Keep the neutral placeholder if release metadata cannot be read.
+            // Preserve neutral version and release placeholders.
         });
 }
 
@@ -4840,40 +5302,218 @@ function buildAboutSection() {
     var sec = document.createElement("div");
     sec.className = "settingsSection settingsAboutSection";
 
+    function add(parent, tag, className, content) {
+        var element = document.createElement(tag);
+        element.className = className;
+        if (content !== undefined && content !== null) {
+            element.textContent = content;
+        }
+        parent.appendChild(element);
+        return element;
+    }
+
+    function sectionHeading(label) {
+        return add(sec, "h3", "settingsAboutHeading", label);
+    }
+
+    function feature(parent, heading, description) {
+        var item = add(parent, "div", "settingsAboutFeature");
+        add(item, "h4", "settingsAboutFeatureTitle", heading);
+        add(item, "p", "settingsAboutParagraph", description);
+        return item;
+    }
+
     var titleRow = document.createElement("div");
     titleRow.className = "settingsSectionTitle";
-    titleRow.innerHTML = '<span class="material-icons">info</span><span class="settingsSectionText">About SROVA</span>';
+    add(titleRow, "span", "material-icons", "info");
+    var aboutTitle = add(
+        titleRow, "span", "settingsSectionText", "About SROVA"
+    );
     sec.appendChild(titleRow);
 
-    var description = document.createElement("div");
-    description.className = "settingsSectionDesc settingsAboutDescription";
-    description.textContent = "A lightweight, Linux-native audio engine for Tidal, internet radio, and local music, built for audiophiles who want zero UI overhead, a confirmed BP path, and full remote control — without compromise.";
-    sec.appendChild(description);
+    var intro = add(sec, "div", "settingsAboutIntro");
 
-    var version = document.createElement("div");
-    version.className = "settingsStatus settingsAboutVersion";
-    version.textContent = "Ver …";
-    sec.appendChild(version);
-    loadAboutVersion(version);
+    add(
+        intro, "h2", "settingsAboutTagline",
+        "Pure Sound. No Compromise."
+    );
 
-    var websiteRow = document.createElement("div");
-    websiteRow.className = "settingsAboutWebsiteRow";
+    add(
+        intro, "p", "settingsAboutParagraph",
+        "SROVA is a free, open-source, Linux-native music player " +
+        "designed for listeners who value sound quality, simplicity " +
+        "and control."
+    );
 
-    var websiteIcon = document.createElement("span");
-    websiteIcon.className = "material-icons settingsAboutWebsiteIcon";
+    add(
+        intro, "p", "settingsAboutParagraph",
+        "Headless by design, SROVA runs quietly beside your audio " +
+        "system without requiring a monitor or keyboard. Choose " +
+        "your music from a phone, tablet or browser, then let the " +
+        "music take centre stage."
+    );
+
+    sectionHeading("The Listening Experience");
+
+    var experience = add(sec, "div", "settingsAboutGrid");
+
+    feature(
+        experience,
+        "Your music, one player.",
+        "Enjoy TIDAL, Qobuz, Local Music, NAS libraries and " +
+        "Internet Radio from one unified interface, with optional " +
+        "Spotify Connect integration."
+    );
+
+    feature(
+        experience,
+        "Built for high-fidelity playback.",
+        "Bit-perfect playback for supported sources, direct ALSA " +
+        "audio output, exclusive DAC access and volume-lock " +
+        "protection where supported."
+    );
+
+    sectionHeading("The SROVA Suite");
+
+    var suite = add(sec, "div", "settingsAboutGrid");
+
+    feature(
+        suite,
+        "SROVA Player",
+        "The headless Linux music engine at the heart of SROVA."
+    );
+
+    feature(
+        suite,
+        "SROVA Remote",
+        "Control your music system from the SROVA Remote Android " +
+        "app or a web browser."
+    );
+
+    var cast = add(sec, "section", "settingsAboutCast");
+
+    add(
+        cast, "h4", "settingsAboutCastTitle",
+        "SROVA Cast — Now Playing, Reimagined"
+    );
+
+    add(
+        cast, "p", "settingsAboutCastTagline",
+        "Because your music deserves a beautiful screen."
+    );
+
+    add(
+        cast, "p", "settingsAboutParagraph",
+        "SROVA Cast transforms a dedicated display into an elegant, " +
+        "purpose-designed Now Playing experience. Album artwork, " +
+        "artist and track information, audio format and playback " +
+        "progress come together in a carefully composed visual " +
+        "presentation that celebrates the music."
+    );
+
+    add(
+        cast, "p", "settingsAboutParagraph",
+        "Its distinctive aesthetic is deliberately restrained, " +
+        "designed to complement the listening room rather than " +
+        "compete for attention."
+    );
+
+    add(
+        cast, "h4", "settingsAboutFeatureTitle",
+        "And when the music stops, the experience continues."
+    );
+
+    add(
+        cast, "p", "settingsAboutParagraph",
+        "SROVA Cast becomes the SROVA Clock — an original 24-hour " +
+        "timepiece featuring a bespoke SROVA typeface. Designed " +
+        "for the listening room, the clock operates independently " +
+        "once the receiver is configured, even when the SROVA " +
+        "Player is switched off."
+    );
+
+    add(
+        cast, "p", "settingsAboutCastAudio",
+        "Only the visuals are cast. Never the audio."
+    );
+
+    add(
+        cast, "p", "settingsAboutParagraph",
+        "Music continues uninterrupted through the SROVA Player " +
+        "and its connected DAC. SROVA Cast neither routes nor " +
+        "alters the audio signal."
+    );
+
+    sectionHeading("What's New");
+
+    var release = add(
+        sec, "div", "settingsAboutRelease"
+    );
+
+    add(
+        release, "p", "settingsAboutReleaseUnavailable",
+        "Release highlights are unavailable until the installed " +
+        "version is confirmed."
+    );
+
+    sectionHeading("A Beyond Money Endeavour");
+
+    add(
+        sec, "p", "settingsAboutParagraph",
+        "SROVA is a B-ME — Beyond Money Endeavour. Built for the " +
+        "love of music and the satisfaction of creating something " +
+        "worthwhile, SROVA is free of charge, open source and " +
+        "non-commercial. No premium tiers. No SROVA subscription fees."
+    );
+
+    add(
+        sec, "p", "settingsAboutParagraph",
+        "SROVA respects the artists, music owners and streaming " +
+        "services that make listening possible. Access to subscription " +
+        "music services remains subject to their own requirements."
+    );
+
+    sectionHeading("Built on Open Source");
+
+    add(
+        sec, "p", "settingsAboutParagraph",
+        "SROVA grew from experiments with the open-source hiresTI " +
+        "project and continues to benefit from the work of the " +
+        "wider open-source community."
+    );
+
+    add(
+        sec, "p", "settingsAboutPhilosophy",
+        "The technology should serve the music, not become the " +
+        "focus of the listening experience."
+    );
+
+    sectionHeading("Version & Project");
+
+    var version = add(
+        sec, "div", "settingsStatus settingsAboutVersion",
+        "Ver …"
+    );
+
+    loadAboutVersion(version, release, aboutTitle);
+
+    var websiteRow = add(sec, "div", "settingsAboutWebsiteRow");
+
+    var websiteIcon = add(
+        websiteRow, "span", "material-icons settingsAboutWebsiteIcon",
+        "public"
+    );
+
     websiteIcon.setAttribute("aria-hidden", "true");
-    websiteIcon.textContent = "public";
-    websiteRow.appendChild(websiteIcon);
 
-    var website = document.createElement("a");
+    var website = add(
+        websiteRow, "a", "settingsHelpLink settingsAboutWebsiteLink",
+        "srova.music"
+    );
+
     website.href = "https://srova.music";
     website.target = "_blank";
     website.rel = "noopener";
-    website.className = "settingsHelpLink settingsAboutWebsiteLink";
-    website.textContent = "srova.music";
-    websiteRow.appendChild(website);
-
-    sec.appendChild(websiteRow);
 
     renderAboutUpdateStatus(sec);
 
@@ -8433,6 +9073,26 @@ function buildDacSection() {
     sec.appendChild(buildSrovaVolumeSafetyPanel(true));
 
     var dacSaveInFlight = false;
+    var dacLoadGeneration = 0;
+    var dacLoadsInFlight = 0;
+    var dacRefreshTimer = null;
+
+    function dacSectionMounted() {
+        return !!(settingsView && settingsView.contains(sec));
+    }
+
+    function dacSectionVisible() {
+        return dacSectionMounted() &&
+            settingsView.style.display !== "none" &&
+            currentSettingsTab === "audio" &&
+            document.hidden !== true;
+    }
+
+    function dacInputBusy() {
+        return dacSaveInFlight || filterSaveInFlight ||
+            document.activeElement === driverSelect ||
+            document.activeElement === deviceSelect;
+    }
 
     function setFilterVisual(enabled) {
         recommendedOnly = !!enabled;
@@ -8448,8 +9108,22 @@ function buildDacSection() {
         return opt ? (opt.getAttribute("data-name") || "") : "";
     }
 
-    function setLockedState(state) {
+    function setLockedState(state, requestStatusRevision, lockAtRequest) {
         var locked = !!(state && state.dac_locked);
+
+        // A newer /status update always wins over an older Settings
+        // response. Also recognize direct global-lock changes.
+        var newerStatus =
+            (typeof _dacStatusRevision === "number" &&
+             _dacStatusRevision !== requestStatusRevision) ||
+            currentDacLocked !== lockAtRequest;
+
+        if (newerStatus) {
+            locked = !!currentDacLocked;
+        } else {
+            currentDacLocked = locked;
+        }
+
         var hasSelectedDevice = !!deviceSelect.value;
         var hasAvailableDevice = Array.prototype.some.call(
             deviceSelect.options,
@@ -8457,11 +9131,8 @@ function buildDacSection() {
         );
         driverSelect.disabled = locked || dacSaveInFlight || !hasSelectedDevice;
         deviceSelect.disabled = locked || dacSaveInFlight || !hasAvailableDevice;
-        currentDacName = state && state.output_selected === true ?
-            _dacDisplayName(state.dac_name, state.alsa_driver, state.alsa_device) :
-            "";
-        currentDacLocked = locked;
-        syncDacNameDisplay();
+        // Settings never changes the player-bar DAC name.
+        // Global lock ownership was resolved above.
         if (locked) {
             lockNotice.textContent = "Unlock DAC to change audio output. Use Release DAC to stop playback and release the current device.";
             lockNotice.classList.add("dacLocked");
@@ -8477,6 +9148,7 @@ function buildDacSection() {
             ((current && (current.device || current.alsa_device)) || "") :
             "";
         var currentDriver = (current && (current.driver || current.alsa_driver)) || "ALSA";
+        var currentAvailable = !!(current && current.device_available === true);
         deviceSelect.innerHTML = "";
         if (!devices || !devices.length) {
             var emptyOption = document.createElement("option");
@@ -8519,7 +9191,7 @@ function buildDacSection() {
             if (otherGroup.children.length) { deviceSelect.appendChild(otherGroup); }
         }
         driverSelect.value = currentDriver;
-        var currentOption = Array.prototype.some.call(deviceSelect.options, function(opt) {
+        var currentOption = currentAvailable && Array.prototype.some.call(deviceSelect.options, function(opt) {
             return opt.value === currentDevice;
         });
         if (currentOption) {
@@ -8537,12 +9209,35 @@ function buildDacSection() {
     }
 
     function loadDacUi(message) {
-        if (message) { status.textContent = message; }
+        var background = arguments[1] === true;
+        if (background && (!dacSectionVisible() ||
+            dacLoadsInFlight > 0 || dacInputBusy())) {
+            return Promise.resolve(false);
+        }
+        if (message && dacSectionMounted()) { status.textContent = message; }
+        var requestGeneration = ++dacLoadGeneration;
+        var requestAvailabilityIdentity = _dacStatusIdentity;
+        var requestAvailabilityGeneration = ++_dacAvailabilityGeneration;
+        var requestStatusRevision =
+            typeof _dacStatusRevision === "number" ?
+                _dacStatusRevision : 0;
+        var lockAtRequest = currentDacLocked;
+        dacLoadsInFlight++;
         return Promise.all([
             fetch("/api/audio/output").then(function(res) { return res.json(); }),
             fetch("/api/audio/devices").then(function(res) { return res.json(); })
         ]).then(function(results) {
+            if (requestGeneration !== dacLoadGeneration ||
+                !dacSectionMounted() ||
+                (background && (!dacSectionVisible() || dacInputBusy()))) {
+                return false;
+            }
             var output = results[0] || {};
+            _dacAcceptAvailabilityOutput(
+                output,
+                requestAvailabilityGeneration,
+                requestAvailabilityIdentity
+            );
             var devicesPayload = results[1] || {};
             audioOutputSafetyReady =
                 Number(devicesPayload.warning_version || 0) ===
@@ -8559,7 +9254,8 @@ function buildDacSection() {
                 output_selected: output.output_selected,
                 driver: output.alsa_driver,
                 device: output.alsa_device,
-                dac_name: output.dac_name
+                dac_name: output.dac_name,
+                device_available: output.device_available
             }, nextRecommendedOnly);
             var display = output.output_selected === true ?
                 _dacDisplayName(output.dac_name, output.alsa_driver, output.alsa_device) :
@@ -8582,12 +9278,12 @@ function buildDacSection() {
                 '<div class="dacCurrentMain">' + _escapeText(output.output_selected === true ? ((output.alsa_driver || "ALSA") + " / " + (output.alsa_device || "")) : "No output selected") + '</div>' +
                 '<div class="dacCurrentName">' + _escapeText(display || (output.output_selected === true ? "Unknown DAC" : "Choose a detected output below")) + '</div>' +
                 recommendationNote;
-            setLockedState(output);
+            setLockedState(output, requestStatusRevision, lockAtRequest);
             filterToggle.disabled = filterSaveInFlight || !audioOutputSafetyReady;
             if (!audioOutputSafetyReady) {
                 status.textContent =
                     "Restart SROVA to activate the new audio-output safety controls.";
-                return;
+                return true;
             }
             if (!message) {
                 if (output.device_recommended === false && nextRecommendedOnly) {
@@ -8600,8 +9296,21 @@ function buildDacSection() {
                     status.textContent = "";
                 }
             }
+            return true;
         }).catch(function() {
-            status.textContent = "Could not load DAC devices. Check the server is reachable.";
+            _dacAvailabilityUnknown(
+                requestAvailabilityGeneration,
+                requestAvailabilityIdentity
+            );
+            if (requestGeneration === dacLoadGeneration &&
+                dacSectionMounted()) {
+                status.textContent =
+                    "Could not load DAC devices. Check the server is reachable.";
+            }
+            return false;
+        }).then(function(applied) {
+            dacLoadsInFlight = Math.max(0, dacLoadsInFlight - 1);
+            return applied;
         });
     }
 
@@ -8661,11 +9370,12 @@ function buildDacSection() {
     refreshBtn.onclick = function() {
         refreshBtn.disabled = true;
         status.textContent = "Refreshing devices…";
-        loadDacUi("Refreshing devices…").then(function() {
+        loadDacUi("Refreshing devices…").then(function(applied) {
+            if (!dacSectionMounted()) { return; }
             refreshBtn.disabled = false;
-            status.textContent = "Devices refreshed.";
+            if (applied) { status.textContent = "Devices refreshed."; }
         }).catch(function() {
-            refreshBtn.disabled = false;
+            if (dacSectionMounted()) { refreshBtn.disabled = false; }
         });
     };
 
@@ -8726,10 +9436,10 @@ function buildDacSection() {
                 if (d.error) {
                     status.textContent = "Failed: " + d.error;
                 } else {
-                    status.textContent = "DAC released. You can now change audio output.";
+                    status.textContent = "DAC release requested. Wait for the output status to confirm the DAC is unlocked.";
                     playing = false;
                     updatePlayPauseIcon();
-                    loadDacUi("DAC released. You can now change audio output.");
+                    loadDacUi("DAC release requested. Wait for the output status to confirm the DAC is unlocked.");
                 }
             })
             .catch(function() {
@@ -8751,8 +9461,8 @@ function buildDacSection() {
                 if (d.error) {
                     status.textContent = "Failed: " + d.error;
                 } else {
-                    status.textContent = "Exclusive mode set. Press Play to start bit-perfect playback.";
-                    loadDacUi("Exclusive mode set. Press Play to start bit-perfect playback.");
+                    status.textContent = "Exclusive mode requested. Output acquisition has not yet been confirmed.";
+                    loadDacUi("Exclusive mode requested. Output acquisition has not yet been confirmed.");
                 }
             })
             .catch(function() {
@@ -8763,6 +9473,21 @@ function buildDacSection() {
     };
 
     loadDacUi();
+
+    // A three-second interval detects hardware changes independently
+    // of the lightweight one-second /status playback poll.
+    // Only visible Audio Settings performs device discovery.
+    dacRefreshTimer = setInterval(function() {
+        if (!dacSectionMounted()) {
+            clearInterval(dacRefreshTimer);
+            dacRefreshTimer = null;
+            return;
+        }
+        if (dacSectionVisible()) {
+            loadDacUi(null, true);
+        }
+    }, 3000);
+
     return sec;
 }
 
@@ -11039,6 +11764,7 @@ function clearPlaybackTechDisplay() {
         playerMeta.textContent = "READY";
         playerMeta.className = "audioInfoBox audioInfoOff";
     }
+    _applyDacAvailabilityToPlayerBar();
 }
 
 function applyStandbyPlayerBar() {
@@ -11062,6 +11788,7 @@ function applyStandbyPlayerBar() {
         bit_perfect_reason: "Nothing playing"
     }, false);
     _updatePlayerBarLinks({});
+    _updateNowPlayingArtistLink({});
     updateHomeHeroNowPlaying({
         playing: false,
         current_track_valid: false,
@@ -11941,6 +12668,7 @@ function pollStatus() {
             // player-bar metadata. Missing IDs deliberately clear stale links
             // while a new TIDAL track is still resolving.
             _updatePlayerBarLinks(s);
+            _updateNowPlayingArtistLink(s);
             syncPlayerTrayTrackInfo(s);
             if (nowPlayingView && !nowPlayingView.classList.contains("hidden")) {
                 syncNowPlayingButtons();
@@ -11967,6 +12695,11 @@ function pollStatus() {
 }
 
 setInterval(pollStatus, 1000);
+
+// F3: bounded physical availability refresh independent of Audio Settings.
+setInterval(function() {
+    _refreshDacAvailability(false);
+}, _dacAvailabilityIntervalMs);
 
 
 // --- Track highlight ---
@@ -12100,6 +12833,7 @@ function updateTechInfo(sampleRate, bitDepth, codec) {
             playerMeta.className = "audioInfoBox audioInfoOff";
         }
     }
+    _applyDacAvailabilityToPlayerBar();
     // Update Now Playing quality badge directly (works from any view)
     if (nowPlayingQuality && lastTechText) {
         if (!nowPlayingView.classList.contains("hidden")) {
@@ -14682,19 +15416,8 @@ function renderQobuzRadioTracks(
     );
 
     if (!tracks.length) {
-        var empty =
-            document.createElement(
-                "div"
-            );
-
-        empty.className =
-            "unavailableMsg";
-
-        empty.textContent =
-            "No tracks found.";
-
-        trackList.appendChild(
-            empty
+        renderPlaylistsState(
+            trackList, "empty", "No tracks found."
         );
 
         renderAlbumQueueBtn(
@@ -19281,7 +20004,10 @@ function attachQobuzSourceSearch(
 // search, Radio and Settings/auth UI.
 
 var QOBUZ_WALL_PAGE_LIMIT = 24;
+var QOBUZ_LIBRARY_FULL_PAGE_LIMIT = 100;
 var QOBUZ_LIBRARY_FULL_MAX_PAGES = 500;
+var QOBUZ_LIBRARY_FULL_FETCH_CONCURRENCY = 3;
+var QOBUZ_LIBRARY_PARALLEL_MIN_PAGES = 4;
 
 var QOBUZ_WALL_SECTION_SPECS = [
     {
@@ -19464,11 +20190,15 @@ function scheduleQobuzWallFetch(work) {
 }
 
 
-function qobuzCatalogUrl(spec, offset) {
+function qobuzCatalogUrl(spec, offset, pageLimit) {
     var parts = [
         "op=" + encodeURIComponent(spec.op),
         "limit=" + encodeURIComponent(
-            String(QOBUZ_WALL_PAGE_LIMIT)
+            String(
+                pageLimit === undefined
+                    ? QOBUZ_WALL_PAGE_LIMIT
+                    : pageLimit
+            )
         ),
         "offset=" + encodeURIComponent(
             String(offset || 0)
@@ -19544,44 +20274,18 @@ function qobuzLibraryQualityDataValue(item) {
 
 
 function fetchAllQobuzLibraryItems(spec) {
-    if (
-        !spec ||
-        spec.sectionKind !== "library"
-    ) {
+    if (!spec || spec.sectionKind !== "library") {
         return Promise.reject(
-            new Error(
-                "Invalid Qobuz library section."
-            )
+            new Error("Invalid Qobuz library section.")
         );
     }
 
-    var items = [];
-    var offset = 0;
-    var expectedTotal = null;
-    var pageCount = 0;
+    var limit = QOBUZ_LIBRARY_FULL_PAGE_LIMIT;
 
-    function fetchPage() {
-        if (
-            pageCount >=
-            QOBUZ_LIBRARY_FULL_MAX_PAGES
-        ) {
-            return Promise.reject(
-                new Error(
-                    "Qobuz library exceeds the safe page limit."
-                )
-            );
-        }
-
-        pageCount += 1;
-
+    function fetchPage(pageOffset, confirmedTotal) {
         return fetchWithTimeout(
-            qobuzCatalogUrl(
-                spec,
-                offset
-            ),
-            {
-                cache: "no-store"
-            },
+            qobuzCatalogUrl(spec, pageOffset, limit),
+            { cache: "no-store" },
             7000
         )
         .then(function(response) {
@@ -19590,7 +20294,6 @@ function fetchAllQobuzLibraryItems(spec) {
                     "Qobuz library request failed."
                 );
             }
-
             return response.json();
         })
         .then(function(data) {
@@ -19604,57 +20307,98 @@ function fetchAllQobuzLibraryItems(spec) {
                 );
             }
 
-            if (expectedTotal === null) {
-                var total =
-                    Number(data.total);
+            var total = Number(data.total);
 
-                if (
-                    Number.isFinite(total) &&
-                    total >= 0
-                ) {
-                    expectedTotal =
-                        total;
-                }
-            }
-
-            var page =
-                data.items;
-
-            items =
-                items.concat(page);
-
-            offset +=
-                page.length;
-
-            if (!page.length) {
-                return items;
+            if (
+                !Number.isFinite(total) ||
+                total < 0
+            ) {
+                total = null;
             }
 
             if (
-                expectedTotal !== null &&
-                offset >= expectedTotal
+                confirmedTotal !== null &&
+                total !== confirmedTotal
             ) {
-                return items;
+                throw new Error(
+                    "Qobuz library total changed during loading."
+                );
             }
 
             if (
-                page.length <
-                QOBUZ_WALL_PAGE_LIMIT
+                data.offset !== undefined &&
+                Number(data.offset) !== pageOffset
             ) {
-                return items;
+                throw new Error(
+                    "Qobuz library page offset mismatch."
+                );
             }
+
+            if (
+                data.limit !== undefined &&
+                Number(data.limit) !== limit
+            ) {
+                throw new Error(
+                    "Qobuz library page limit mismatch."
+                );
+            }
+
+            var page = data.items;
+            var knownTotal =
+                confirmedTotal === null
+                    ? total
+                    : confirmedTotal;
+
+            if (
+                page.length > limit ||
+                (
+                    knownTotal !== null &&
+                    page.length >
+                        Math.max(
+                            0,
+                            knownTotal - pageOffset
+                        )
+                )
+            ) {
+                throw new Error(
+                    "Qobuz library page exceeds declared bounds."
+                );
+            }
+
+            if (
+                !page.length &&
+                knownTotal !== null &&
+                pageOffset < knownTotal
+            ) {
+                throw new Error(
+                    "Qobuz library returned an empty page before its declared total."
+                );
+            }
+
+            return {
+                total: total,
+                items: page
+            };
+        });
+    }
+
+    return fetchPage(0, null)
+        .then(function(firstPage) {
+            var total = firstPage.total;
 
             /*
-             * Q7C normally supplies a validated finite total.
-             * Without it, deliberately stop after one bounded page
-             * rather than beginning an open-ended provider loop.
+             * Preserve the existing bounded fallback if
+             * the provider omits a usable total.
              */
-            if (expectedTotal === null) {
-                return items;
+            if (total === null) {
+                return firstPage.items;
             }
 
+            var pageCount =
+                Math.max(1, Math.ceil(total / limit));
+
             if (
-                pageCount >=
+                pageCount >
                 QOBUZ_LIBRARY_FULL_MAX_PAGES
             ) {
                 throw new Error(
@@ -19662,13 +20406,104 @@ function fetchAllQobuzLibraryItems(spec) {
                 );
             }
 
-            return fetchPage();
+            if (pageCount === 1) {
+                return firstPage.items;
+            }
+
+            var pages = Object.create(null);
+            pages[0] = firstPage.items;
+
+            var nextOffset = limit;
+            var firstError = null;
+
+            /*
+             * A worker reserves one positional offset at a
+             * time. All results are assembled by offset,
+             * never by network completion order.
+             */
+            function runWorker() {
+                if (
+                    firstError ||
+                    nextOffset >= total
+                ) {
+                    return Promise.resolve();
+                }
+
+                var pageOffset = nextOffset;
+                nextOffset += limit;
+
+                return fetchPage(pageOffset, total)
+                    .then(
+                        function(result) {
+                            pages[pageOffset] =
+                                result.items;
+                            return runWorker();
+                        },
+                        function(error) {
+                            if (!firstError) {
+                                firstError = error;
+                            }
+                        }
+                    );
+            }
+
+            /*
+             * Tiny libraries remain sequential. Larger
+             * libraries use at most three requests at once.
+             */
+            var concurrency =
+                pageCount <
+                    QOBUZ_LIBRARY_PARALLEL_MIN_PAGES
+                    ? 1
+                    : Math.min(
+                        QOBUZ_LIBRARY_FULL_FETCH_CONCURRENCY,
+                        pageCount - 1
+                    );
+
+            var workers = [];
+
+            for (
+                var i = 0;
+                i < concurrency;
+                i++
+            ) {
+                workers.push(runWorker());
+            }
+
+            /*
+             * Wait for outstanding workers even after a
+             * failure; do not launch further pages or
+             * return partially collected results.
+             */
+            return Promise.all(workers)
+                .then(function() {
+                    if (firstError) {
+                        throw firstError;
+                    }
+
+                    var ordered = [];
+
+                    for (
+                        var offset = 0;
+                        offset < total;
+                        offset += limit
+                    ) {
+                        var page = pages[offset];
+
+                        if (!Array.isArray(page)) {
+                            throw new Error(
+                                "Qobuz library page is missing."
+                            );
+                        }
+
+                        ordered =
+                            ordered.concat(page);
+                    }
+
+                    return ordered;
+                });
         });
-    }
-
-    return fetchPage();
 }
-
 
 function qobuzWallQualityLabel(item) {
     var quality = item && item.quality;
@@ -20060,6 +20895,7 @@ function qobuzAlbumTrackPayload(track, album) {
         provider_track_id: nativeId,
         title: String(track.title || ""),
         artist: String(track.artist || album.artist || ""),
+        artist_id: String(track.artist_id || ""),
         cover: String(
             track.artwork_url ||
             album.artwork_url ||
@@ -20350,10 +21186,9 @@ function renderQobuzAlbumTracks(tracks, album) {
     trackList.classList.remove("trackListWide");
 
     if (!tracks.length) {
-        var empty = document.createElement("div");
-        empty.className = "unavailableMsg";
-        empty.textContent = "No tracks found.";
-        trackList.appendChild(empty);
+        renderPlaylistsState(
+            trackList, "empty", "No tracks found."
+        );
         renderQobuzAlbumActions([], album);
         return;
     }
@@ -22193,8 +23028,10 @@ function loadLocalMusicBrowse() {
     var browse = document.getElementById("localMusicBrowse");
     if (!browse) { return; }
     setLocalMusicSourceBackMode(false);
-    setLocalMusicStatus("Loading music library...");
-    browse.innerHTML = "";
+    setLocalMusicStatus("");
+    renderPlaylistsState(
+        browse, "loading", "Loading music library..."
+    );
     fetch("/api/local/library/albums?limit=500&sort=" + encodeURIComponent(localMusicAlbumSort || "latest"))
         .then(function(r) { return r.json(); })
         .then(function(data) {
@@ -22202,7 +23039,10 @@ function loadLocalMusicBrowse() {
             renderLocalMusicBrowse(data || {});
         })
         .catch(function() {
-            setLocalMusicStatus("Could not load My Music.");
+            setLocalMusicStatus("");
+            renderPlaylistsState(
+                browse, "error", "Could not load My Music."
+            );
         });
 }
 
@@ -22905,6 +23745,12 @@ function playLocalLibraryTrack(track, indexInContext) {
               album: data.album || track.album || "",
               cover: playerArt.src || ""
           });
+          _updateNowPlayingArtistLink({
+              source: "local",
+              current_track_id: currentPlayingId,
+              artist: data.artist || track.artist || "",
+              cover: playerArt.src || ""
+          });
           syncPlayerTrayTrackInfo({
               source: "local",
               title: data.title || track.title || "",
@@ -23215,10 +24061,7 @@ function renderQobuzSavedAlbumsGrid(
         !items ||
         items.length === 0
     ) {
-        container.innerHTML =
-            '<div class="libraryLoading">' +
-            'Nothing here yet.' +
-            '</div>';
+        renderPlaylistsState(container, "empty", "Nothing here yet.");
 
         return;
     }
@@ -23330,7 +24173,7 @@ function showQobuzMyAlbums() {
 
     if (title) {
         title.textContent =
-            "My Albums";
+            "Qobuz My Albums";
     }
 
     renderLibraryViewToggle(
@@ -23350,9 +24193,7 @@ function showQobuzMyAlbums() {
         return;
     }
 
-    grid.innerHTML =
-        '<div class="libraryLoading">' +
-        'Loading...</div>';
+    renderPlaylistsState(grid, "loading", "Loading...");
 
     var spec =
         qobuzLibrarySpecByKey(
@@ -23360,10 +24201,7 @@ function showQobuzMyAlbums() {
         );
 
     if (!spec) {
-        grid.innerHTML =
-            '<div class="libraryLoading">' +
-            'Could not load albums.' +
-            '</div>';
+        renderPlaylistsState(grid, "error", "Could not load albums.");
 
         return;
     }
@@ -23410,16 +24248,14 @@ function showQobuzMyAlbums() {
             return;
         }
 
-        grid.innerHTML =
-            '<div class="libraryLoading">' +
-            'Could not load albums.' +
-            '</div>';
+        renderPlaylistsState(grid, "error", "Could not load albums.");
     });
 }
 
 
 function showMyAlbums() {
     if (!requireOnlineSource()) { return; }
+    setCurrentStreamingProvider("tidal");
     showView("myalbums");
     var grid = document.getElementById("myAlbumsGrid");
     if (!grid) { return; }
@@ -23432,7 +24268,7 @@ function showMyAlbums() {
         renderLibraryGrid(grid, cached, function(item) { handleItemClick(item, "myalbums"); });
         return;
     }
-    grid.innerHTML = '<div class="libraryLoading">Loading...</div>';
+    renderPlaylistsState(grid, "loading", "Loading...");
     var libraryGeneration = tidalLibraryUiGeneration;
     fetchWithTimeout("/tidal/myalbums", {}, 5000)
         .then(function(r) { return r.json(); })
@@ -23443,7 +24279,7 @@ function showMyAlbums() {
         })
         .catch(function() {
             refreshOnlineSourceState();
-            grid.innerHTML = '<div class="libraryLoading">Could not load albums.</div>';
+            renderPlaylistsState(grid, "error", "Could not load albums.");
         });
 }
 
@@ -23460,10 +24296,7 @@ function renderQobuzSavedTracksList(
         !items ||
         items.length === 0
     ) {
-        container.innerHTML =
-            '<div class="libraryLoading">' +
-            'Nothing here yet.' +
-            '</div>';
+        renderPlaylistsState(container, "empty", "Nothing here yet.");
 
         return;
     }
@@ -23584,7 +24417,7 @@ function showQobuzMyTracks() {
 
     if (title) {
         title.textContent =
-            "My Tracks";
+            "Qobuz My Tracks";
     }
 
     renderLibraryViewToggle(
@@ -23604,9 +24437,7 @@ function showQobuzMyTracks() {
         return;
     }
 
-    grid.innerHTML =
-        '<div class="libraryLoading">' +
-        'Loading...</div>';
+    renderPlaylistsState(grid, "loading", "Loading...");
 
     var spec =
         qobuzLibrarySpecByKey(
@@ -23614,10 +24445,7 @@ function showQobuzMyTracks() {
         );
 
     if (!spec) {
-        grid.innerHTML =
-            '<div class="libraryLoading">' +
-            'Could not load tracks.' +
-            '</div>';
+        renderPlaylistsState(grid, "error", "Could not load tracks.");
 
         return;
     }
@@ -23664,20 +24492,18 @@ function showQobuzMyTracks() {
             return;
         }
 
-        grid.innerHTML =
-            '<div class="libraryLoading">' +
-            'Could not load tracks.' +
-            '</div>';
+        renderPlaylistsState(grid, "error", "Could not load tracks.");
     });
 }
 
 
 function showMySongs() {
     if (!requireOnlineSource()) { return; }
+    setCurrentStreamingProvider("tidal");
 
     var title = mySongsView &&
         mySongsView.querySelector(".libraryViewTitle");
-    if (title) { title.textContent = "My Songs"; }
+    if (title) { title.textContent = "TIDAL My Songs"; }
 
     showView("mysongs");
     var grid = document.getElementById("mySongsGrid");
@@ -23690,7 +24516,7 @@ function showMySongs() {
         renderSongsList(grid, cached);
         return;
     }
-    grid.innerHTML = '<div class="libraryLoading">Loading...</div>';
+    renderPlaylistsState(grid, "loading", "Loading...");
     var libraryGeneration = tidalLibraryUiGeneration;
     fetchWithTimeout("/tidal/mysongs", {}, 5000)
         .then(function(r) { return r.json(); })
@@ -23701,14 +24527,14 @@ function showMySongs() {
         })
         .catch(function() {
             refreshOnlineSourceState();
-            grid.innerHTML = '<div class="libraryLoading">Could not load songs.</div>';
+            renderPlaylistsState(grid, "error", "Could not load songs.");
         });
 }
 
 function renderLibraryGrid(container, items, onCardClick) {
     container.innerHTML = "";
     if (!items || items.length === 0) {
-        container.innerHTML = '<div class="libraryLoading">Nothing here yet.</div>';
+        renderPlaylistsState(container, "empty", "Nothing here yet.");
         return;
     }
     var grid = document.createElement("div");
@@ -23732,7 +24558,7 @@ function renderLibraryGrid(container, items, onCardClick) {
 function renderSongsList(container, items) {
     container.innerHTML = "";
     if (!items || items.length === 0) {
-        container.innerHTML = '<div class="libraryLoading">Nothing here yet.</div>';
+        renderPlaylistsState(container, "empty", "Nothing here yet.");
         return;
     }
     var list = document.createElement("div");
@@ -23749,7 +24575,9 @@ function renderSongsList(container, items) {
             '</div>' +
             '<div class="librarySongDur">' + formatTime(item.duration || 0) + '</div>';
         (function(it) {
-            row.onclick = function() { handleItemClick(it, "mysongs"); };
+            row.onclick = function(e) {
+                showTidalTrackArtworkMenu(row, it, e, true);
+            };
         }(item));
         list.appendChild(row);
     });
@@ -30032,7 +30860,9 @@ function renderSearchResults(data) {
     });
     lastSearchPayload = normalized;
     if (!normalized.hasAny) {
-        searchResults.innerHTML = '<div class="searchLoading">No results found.</div>';
+        renderPlaylistsState(
+            searchResults, "empty", "No results found."
+        );
         return;
     }
     renderSrovaSearchShell(normalized);
@@ -30450,11 +31280,15 @@ function loadTrackList(context, endpoint, fromView) {
             }
 
             if (tracks.length === 0) {
-                trackList.innerHTML = "";
-                var msg = document.createElement("div");
-                msg.className   = "unavailableMsg";
-                msg.textContent = !Array.isArray(resp) && !resp.tracks ? "Could not load tracks." : "No tracks found.";
-                trackList.appendChild(msg);
+                var tracksUnavailable =
+                    !Array.isArray(resp) && !resp.tracks;
+                renderPlaylistsState(
+                    trackList,
+                    tracksUnavailable ? "error" : "empty",
+                    tracksUnavailable
+                        ? "Could not load tracks."
+                        : "No tracks found."
+                );
                 renderAlbumQueueBtn(
                     [],
                     currentContext ? (currentContext.cover || "") : ""
@@ -30479,6 +31313,13 @@ function loadTrackList(context, endpoint, fromView) {
 // --- Popover (queue actions) ---
 
 function closeActivePopover() {
+    if (
+        activePopover &&
+        typeof activePopover._srovaPopoverCleanup === "function"
+    ) {
+        activePopover._srovaPopoverCleanup();
+        activePopover._srovaPopoverCleanup = null;
+    }
     if (activePopover && activePopover.parentNode) {
         activePopover.parentNode.removeChild(activePopover);
     }
@@ -30575,20 +31416,211 @@ function submitQueueTracks(tracksList, action, successContext) {
 
 function positionQueuePopover(anchorEl, popover) {
     if (!anchorEl || !popover) { return; }
+
+    var edge = 8;
+    var gap = 4;
+    var frame = 0;
+    var visual = window.visualViewport || null;
+
+    // Keep the initial measurement invisible to prevent visual jumps.
+    popover.style.visibility = "hidden";
     document.body.appendChild(popover);
-    var rect = anchorEl.getBoundingClientRect();
-    var top  = rect.bottom + window.scrollY + 4;
-    var left = rect.left   + window.scrollX;
-    var pw = popover.offsetWidth || 180;
-    if (left + pw > window.innerWidth - 8) {
-        left = window.innerWidth - pw - 8;
-    }
-    if (left < 8) {
-        left = 8;
-    }
-    popover.style.top  = top  + "px";
-    popover.style.left = left + "px";
     activePopover = popover;
+
+    function placePopover() {
+        if (activePopover !== popover) { return; }
+
+        if (
+            anchorEl.isConnected === false ||
+            popover.isConnected === false
+        ) {
+            closeActivePopover();
+            return;
+        }
+
+        var scrollX = window.scrollX || window.pageXOffset || 0;
+        var scrollY = window.scrollY || window.pageYOffset || 0;
+
+        var offsetX = visual ? visual.offsetLeft || 0 : 0;
+        var offsetY = visual ? visual.offsetTop || 0 : 0;
+
+        var viewportWidth =
+            (visual && visual.width) ||
+            window.innerWidth ||
+            document.documentElement.clientWidth;
+
+        var viewportHeight =
+            (visual && visual.height) ||
+            window.innerHeight ||
+            document.documentElement.clientHeight;
+
+        var viewportLeft = scrollX + offsetX;
+        var viewportTop = scrollY + offsetY;
+        var viewportRight = viewportLeft + viewportWidth;
+        var viewportBottom = viewportTop + viewportHeight;
+
+        var usableWidth = Math.max(1, viewportWidth - edge * 2);
+        var usableHeight = Math.max(1, viewportHeight - edge * 2);
+
+        // Retain the original outer width whenever space permits.
+        // Narrow visual viewports may reduce it without page overflow.
+        popover.style.boxSizing = "border-box";
+        popover.style.setProperty(
+            "min-width",
+            Math.min(198, usableWidth) + "px",
+            "important"
+        );
+        popover.style.maxWidth = usableWidth + "px";
+        popover.style.maxHeight = usableHeight + "px";
+        popover.style.overflowX = "hidden";
+        popover.style.overflowY = "auto";
+
+        var anchorRect = anchorEl.getBoundingClientRect();
+
+        // Dismiss a detached or completely offscreen anchor.
+        if (
+            anchorRect.bottom < offsetY ||
+            anchorRect.top > offsetY + viewportHeight ||
+            anchorRect.right < offsetX ||
+            anchorRect.left > offsetX + viewportWidth
+        ) {
+            closeActivePopover();
+            return;
+        }
+
+        var anchorLeft = anchorRect.left + scrollX;
+        var anchorRight = anchorRect.right + scrollX;
+        var anchorTop = anchorRect.top + scrollY;
+        var anchorBottom = anchorRect.bottom + scrollY;
+
+        var naturalHeight = popover.scrollHeight;
+
+        var below = Math.max(
+            0,
+            viewportBottom - edge - anchorBottom - gap
+        );
+
+        var above = Math.max(
+            0,
+            anchorTop - viewportTop - edge - gap
+        );
+
+        // Prefer below; flip only when below cannot accommodate
+        // the menu and above provides a better placement.
+        var openAbove =
+            naturalHeight > below &&
+            (naturalHeight <= above || above > below);
+
+        var availableHeight = openAbove ? above : below;
+
+        popover.style.maxHeight =
+            Math.max(1, availableHeight) + "px";
+
+        var menuRect = popover.getBoundingClientRect();
+        var menuWidth = menuRect.width;
+        var menuHeight = menuRect.height;
+
+        // Follow the triggering control rather than a fixed screen slot.
+        var left = anchorLeft;
+
+        if (left + menuWidth > viewportRight - edge) {
+            left = anchorRight - menuWidth;
+        }
+
+        left = Math.max(
+            viewportLeft + edge,
+            Math.min(left, viewportRight - edge - menuWidth)
+        );
+
+        var top = openAbove
+            ? anchorTop - gap - menuHeight
+            : anchorBottom + gap;
+
+        top = Math.max(
+            viewportTop + edge,
+            Math.min(top, viewportBottom - edge - menuHeight)
+        );
+
+        popover.style.left = Math.round(left) + "px";
+        popover.style.top = Math.round(top) + "px";
+        popover.style.visibility = "";
+    }
+
+    function requestReposition(event) {
+        if (activePopover !== popover) { return; }
+
+        // Scrolling within a long menu must not move the menu.
+        // Window resize/scroll targets are not DOM Nodes.
+        // Only DOM scroll targets can belong to this popover.
+        var scrollTarget = event && event.target;
+        if (
+            scrollTarget &&
+            (
+                scrollTarget === popover ||
+                (
+                    typeof scrollTarget.nodeType === "number" &&
+                    popover.contains(scrollTarget)
+                )
+            )
+        ) {
+            return;
+        }
+
+        if (frame) { return; }
+
+        frame = window.requestAnimationFrame(function() {
+            frame = 0;
+            placePopover();
+        });
+    }
+
+    function onMenuKeydown(event) {
+        if (
+            event.key !== "Escape" ||
+            activePopover !== popover
+        ) {
+            return;
+        }
+
+        event.stopPropagation();
+        closeActivePopover();
+
+        if (
+            anchorEl.isConnected !== false &&
+            typeof anchorEl.focus === "function"
+        ) {
+            anchorEl.focus({ preventScroll: true });
+        }
+    }
+
+    window.addEventListener("resize", requestReposition);
+    window.addEventListener("scroll", requestReposition);
+    document.addEventListener("scroll", requestReposition, true);
+    document.addEventListener("keydown", onMenuKeydown);
+
+    if (visual) {
+        visual.addEventListener("resize", requestReposition);
+        visual.addEventListener("scroll", requestReposition);
+    }
+
+    popover._srovaPopoverCleanup = function() {
+        if (frame) {
+            window.cancelAnimationFrame(frame);
+            frame = 0;
+        }
+
+        window.removeEventListener("resize", requestReposition);
+        window.removeEventListener("scroll", requestReposition);
+        document.removeEventListener("scroll", requestReposition, true);
+        document.removeEventListener("keydown", onMenuKeydown);
+
+        if (visual) {
+            visual.removeEventListener("resize", requestReposition);
+            visual.removeEventListener("scroll", requestReposition);
+        }
+    };
+
+    placePopover();
 }
 
 function showQueuePopover(anchorEl, tracksList, e) {
@@ -30740,6 +31772,7 @@ function buildTrackPayload(t, ctxCover) {
         String(t.source || "").toLowerCase() === "qobuz"
     ) {
         payload.source = "qobuz";
+        payload.artist_id = String(t.artist_id || "");
         payload.provider_track_id = String(
             t.provider_track_id ||
             (String(t.id || "").indexOf("qobuz:") === 0
@@ -32067,7 +33100,9 @@ function loadQueue(options) {
             }
         })
         .catch(function() {
-            queueView.innerHTML = '<div class="queueEmpty">Could not load queue.</div>';
+            renderPlaylistsState(
+                queueView, "error", "Could not load queue."
+            );
         });
 }
 
@@ -32174,9 +33209,12 @@ function renderQueue(data, options) {
 
     if (tracks.length === 0) {
         var empty = document.createElement("div");
-        empty.className   = "queueEmpty";
-        empty.textContent = "Queue is empty.";
         queueView.appendChild(empty);
+        renderPlaylistsState(
+            empty,
+            "empty",
+            "Queue is empty."
+        );
         return;
     }
 
@@ -35387,6 +36425,12 @@ function initPlayerInfinitePlayControl() {
 document.addEventListener("visibilitychange", function() {
     if (document.visibilityState === "visible") {
         prepareRadioSourceAfterVisibilityResume();
+        // Discard availability proof retained before the tab was hidden.
+        ++_dacAvailabilityGeneration;
+        _dacAvailabilityState = "unknown";
+        _dacAvailabilityIdentity = _dacStatusIdentity;
+        _applyDacAvailabilityToPlayerBar();
+        _refreshDacAvailability(true);
         restoreSession();
         if (settingsView && settingsView.style.display !== "none") {
             refreshTidalSettingsStatus(_settingsRenderToken);
@@ -35525,15 +36569,70 @@ function restoreSession() {
         .catch(function() {});
 }
 
-function _updateNowPlayingLinks(s) {
-    // Make nowPlayingArtist clickable -> artist page
-    if (nowPlayingArtist && s.artist_id) {
+function _isLocalArtistNavigationStatus(s) {
+    s = s || {};
+    var source = String(s.source || "").toLowerCase();
+    if (source === "local") { return true; }
+    if (source === "qobuz" || source === "tidal" || source === "radio") {
+        return false;
+    }
+    var contextType = String(s.context_type || "").toLowerCase();
+    var trackId = String(s.current_track_id || s.track_id || "");
+    return contextType.indexOf("local") === 0 ||
+        trackId.indexOf("local:") === 0;
+}
+
+function _updateNowPlayingArtistLink(s) {
+    s = s || {};
+    if (!nowPlayingArtist) { return; }
+
+    // Always retire the previous provider callback before rebinding.
+    nowPlayingArtist.style.cursor = "";
+    nowPlayingArtist.title = "";
+    nowPlayingArtist.onclick = null;
+
+    var artist = String(s.artist || "").trim();
+    if (_isLocalArtistNavigationStatus(s)) {
+        if (!artist) { return; }
+        var localCover = s.cover || "";
         nowPlayingArtist.style.cursor = "pointer";
+        nowPlayingArtist.title = artist;
         nowPlayingArtist.onclick = function() {
             closeNowPlaying();
-            loadArtistPage(s.artist_id, s.artist || "", s.cover || "", nowPlayingFromView);
+            openLocalArtistFromPlayerBar(artist, localCover);
         };
+        return;
     }
+
+    var source = String(s.source || "").toLowerCase();
+    if (!s.artist_id || source === "radio") { return; }
+
+    nowPlayingArtist.style.cursor = "pointer";
+    nowPlayingArtist.title = artist;
+    nowPlayingArtist.onclick = function() {
+        closeNowPlaying();
+        if (source === "qobuz") {
+            loadQobuzArtistDetail(
+                s.artist_id,
+                s.artist || "",
+                s.cover || "",
+                nowPlayingFromView,
+                null
+            );
+        } else {
+            loadArtistPage(
+                s.artist_id,
+                s.artist || "",
+                s.cover || "",
+                nowPlayingFromView
+            );
+        }
+    };
+}
+
+function _updateNowPlayingLinks(s) {
+    s = s || {};
+    _updateNowPlayingArtistLink(s);
     // "Playing from" label + navigation for all context types
     var ctxType  = s.context_type  || "";
     var ctxId    = s.context_id    || "";
@@ -35625,7 +36724,22 @@ function _updatePlayerBarLinks(s) {
         playerArtist.style.cursor = "pointer";
         playerArtist.title = s.artist || "";
         playerArtist.onclick = function() {
-            loadArtistPage(s.artist_id, s.artist || "", s.cover || "", "home");
+            if (source === "qobuz") {
+                loadQobuzArtistDetail(
+                    s.artist_id,
+                    s.artist || "",
+                    s.cover || "",
+                    "home",
+                    null
+                );
+            } else {
+                loadArtistPage(
+                    s.artist_id,
+                    s.artist || "",
+                    s.cover || "",
+                    "home"
+                );
+            }
         };
     } else if (playerArtist) {
         playerArtist.style.cursor = "";

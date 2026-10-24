@@ -6,25 +6,39 @@ player computer to a DAC and control playback from a browser on another device.
 SROVA is designed around high-quality native playback, a responsive browser
 interface and clear Bit-Perfect signal-path reporting.
 
-## Version 2.0 release
+## Version 2.1 release
 
 This public source snapshot corresponds to:
 
-- SROVA Version 2.0
-- Debian package version `2.0-1`
+- SROVA Version 2.1
+- Debian package version `2.1-1`
 - default web and control port `8081`
 - canonical installed runtime root `/opt/srova`
 - qualified Debian package architectures: AMD64 and ARM64
 
-This Version 2.0 public source update is derived from the locked private release
-source at commit:
+This Version 2.1 public source snapshot combines the accepted V2.1
+application source with the AMD64 and ARM64 Debian packaging corrections.
+It is curated on top of the published V2.0 public source history.
+The intermediate private engineering commits are preserved separately.
 
-`7e9d57aed0293aca85b2a707cf3843dde59bb2e5`
+The frozen architecture-specific Debian packages were assembled and
+accepted independently. See `RELEASE_PROVENANCE.md` for their source
+identities, checksums and the public-snapshot relationship.
 
 Private Git history is not included. The public repository contains curated
 release source, build materials and tests. Private runtime state, credentials,
 provider tokens, user databases, downloaded third-party runtime artifacts,
 generated packages and development-only material are excluded.
+
+## Version 2.1 improvements
+
+- improved DAC hotplug identity, recovery and selected-device availability
+- hardened Spotify Connect/Soloist endpoint and DAC ownership recovery
+- improved Qobuz artist navigation and streaming-library presentation
+- viewport-aware context menus and refined Spotify Settings
+- improved About page and restored Internet Radio Stop presentation
+
+See `CHANGELOG.md` for the complete release notes.
 
 ## Playback sources and online providers
 
@@ -40,7 +54,7 @@ When one online provider is authenticated, SOURCE 03 identifies that provider
 as TIDAL or QOBUZ. When both providers are available, SOURCE 03 is presented as
 ONLINE.
 
-Version 2.0 includes Qobuz authentication, catalog and library browsing,
+Version 2.0 introduced Qobuz authentication, catalog and library browsing,
 lossless playback, search, playlists, favorites, lyrics, contextual Radio and
 provider-aware navigation alongside TIDAL.
 
@@ -77,14 +91,14 @@ source snapshot.
 
 ## Supported release targets
 
-The Version 2.0 release-qualified package format is Debian `.deb`.
+The Version 2.1 release-qualified package format is Debian `.deb`.
 
 - AMD64: Debian and Debian-family PC or NUC systems
 - ARM64: native Debian ARM64 systems including Raspberry Pi
 
 Other inherited packaging or desktop-oriented source may remain in the tree
 for compatibility or future work, but RPM, Arch and Flatpak packages are not
-qualified Version 2.0 release targets.
+qualified Version 2.1 release targets.
 
 ## Accessing SROVA
 
@@ -115,6 +129,7 @@ Runtime state and user configuration are stored outside the public source tree.
 - `packaging/arm64/build_rc1_deb.sh` — canonical ARM64 wrapper
 - `package.sh` — AMD64/native Debian package source
 - `tests/` — automated test suite
+- `RELEASE_PROVENANCE.md` — accepted source and frozen package identities
 - `CHANGELOG.md` — release history
 - `NOTICE.md` — attribution and third-party notices
 
@@ -128,7 +143,7 @@ On a prepared native AMD64 Debian or Debian-family build host:
 
     ./package.sh deb "$(cat version.txt)"
 
-For Version 2.0 the package version is `2.0-1`.
+For Version 2.1 the package version is `2.1-1`.
 
 Architecture-specific package validation must be completed before publication.
 
@@ -141,7 +156,7 @@ Build on a prepared native Debian ARM64 host such as a Raspberry Pi 5:
 The ARM64 wrapper uses a Git source export and rebuilds the Rust audio core
 natively for ARM64.
 
-See `packaging/arm64/README.md` for the exact Version 2.0 ARM64 build contract.
+See `packaging/arm64/README.md` for the exact Version 2.1 ARM64 build contract.
 
 ## Configuration and secrets
 

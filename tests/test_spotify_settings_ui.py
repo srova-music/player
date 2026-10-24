@@ -458,6 +458,8 @@ def test_dirty_scope_stays_within_explicitly_authorized_paths():
         "tests/test_spotify_orchestrator.py",
         "tests/test_spotify_runtime_components.py",
         "tests/test_spotify_settings_ui.py",
+        "tests/frontend/int6_r4s_tidal_mysongs_start_radio.test.cjs",
+        "tests/frontend/w23_spotify_settings_ui.test.cjs",
         "tests/test_spotify_soloist_supervisor.py",
         "tests/test_spotify_status_api.py",
         "tests/test_v1_4_point3_mmap_fresh_default.py",
@@ -517,3 +519,39 @@ def test_spotify_settings_status_tracks_global_poll_until_standby():
 
     # Standby remains an enabled/discoverable endpoint, not master-disabled.
     assert "SROVA is available in Spotify\'s device picker." in source
+
+
+def test_w23_dates_are_strictly_formatted_from_public_fields():
+    assert "function formatSpotifySoloistDate(value, kind)" in UI
+    assert 'formatSpotifySoloistDate(spotifyArtifact.build_date, "build")' in UI
+    assert 'formatSpotifySoloistDate(spotifyArtifact.expires_at, "expires")' in UI
+    assert 'return "Unavailable";' in UI
+    assert '" UTC"' in UI
+
+
+def test_w23_configured_key_has_deliberate_replacement_mode():
+    source = spotify_source()
+    assert 'keyReplaceBtn.textContent = "Replace API Key";' in source
+    assert 'keyCancelBtn.textContent = "Cancel";' in source
+    assert "var keyReplacementMode = false;" in source
+    assert "keyReplacementMode = true;" in source
+    assert "keyReplacementMode = false;" in source
+    assert "keyInput.focus();" in source
+    assert "keyInput.value = \"\";" in source
+    assert 'keyInput.type = "password";' in source
+
+
+def test_w23_status_authority_and_advisory_remain_intact():
+    source = spotify_source()
+    assert "syncSpotifyNativeBlockedFromStatus(data);" in source
+    assert 'spotifyStatus.key_configured === true' in source
+    assert "An API key and a valid managed Soloist installation" in source
+    assert 'standby: "Disconnected"' in UI
+    assert 'owned: "Spotify active"' in UI
+
+
+def test_w23_hidden_controls_and_cache_identifiers():
+    assert "#settingsView .spotifyApiKeyBlock [hidden]" in CSS
+    assert "display: none !important;" in CSS
+    assert "_w23_spotify_settings_css1" in HTML
+    assert "_w23_spotify_settings_js1" in HTML

@@ -135,7 +135,7 @@ class FakeRuntime:
         self.fail_stop = False
         self.fail_status = False
 
-    def start_private_graph(self):
+    def start_private_graph(self, *, card_number=None, device_number=None):
         self._events.append("runtime.start")
         if self.fail_start:
             raise RuntimeError(f"runtime start {PRIVATE_DETAIL}")
@@ -1175,7 +1175,7 @@ def _sp2c9c3_startup_fixture(*, active, coordinator=None):
         def __init__(self):
             self.started = False
 
-        def start_private_graph(self):
+        def start_private_graph(self, *, card_number=None, device_number=None):
             events.append("runtime_start")
             self.started = True
             return True
@@ -1520,3 +1520,27 @@ def test_standby_deactivate_is_idempotent_without_soloist_control():
     assert system.orchestrator.deactivate() is False
     assert "soloist.deactivate" not in system.events
     assert system.coordinator.state is SpotifyLifecycle.STANDBY
+
+
+def test_w13_exact_selected_binding_reaches_runtime_supervisor():
+    """The selected numeric DAC identity must arrive unchanged."""
+    for card, device in ((3, 2), (0, 0), (7, 1)):
+        system = _system(
+            card=card,
+            device=device,
+            name="Synthetic DAC",
+        )
+        calls = []
+        original_start = system.runtime.start_private_graph
+
+        def checked_start(*, card_number, device_number):
+            calls.append((card_number, device_number))
+            return original_start(
+                card_number=card_number,
+                device_number=device_number,
+            )
+
+        system.runtime.start_private_graph = checked_start
+
+        assert _enable(system, active=False) is True
+        assert calls == [(card, device)]

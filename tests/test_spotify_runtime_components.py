@@ -718,7 +718,7 @@ def test_static_locked_boundaries_allow_only_managed_artifact_update_route():
     assert "build_spotify_managed_components(" not in added
     assert main_source.count('getattr(orchestrator, "prepare_native_claim")') == 1
     assert added.count('getattr(orchestrator, "prepare_native_claim")') in (0, 1)
-    assert added.count("_spotify_orchestrator_for_current_output(") == 2
+    assert main_source.count("_spotify_orchestrator_for_current_output(") == 3
     assert inspect.getsource(
         backend._reconcile_existing_spotify_endpoint
     ).count("_spotify_orchestrator_for_current_output(") == 1

@@ -1886,6 +1886,27 @@ body:not(.hires) #waveformBars span {
     display: none !important;
 }
 
+/* R4-M: the full-width saved-track list is a direct
+   child of #mySongsGrid and otherwise receives cursor:pointer.
+   Suppress native highlight at this ancestor without changing
+   the interactive track rows or other library views. */
+#mySongsGrid > .tidalSongList {
+    cursor: default !important;
+    -webkit-tap-highlight-color: transparent !important;
+    -webkit-touch-callout: none !important;
+    -webkit-user-select: none !important;
+    user-select: none !important;
+}
+
+/* R4: touch feedback on TIDAL/Qobuz saved-track rows. */
+#mySongsGrid .tidalSongList .librarySongRow,
+#mySongsGrid .tidalSongList .librarySongRow * {
+    -webkit-tap-highlight-color: transparent !important;
+    -webkit-touch-callout: none !important;
+    -webkit-user-select: none !important;
+    user-select: none !important;
+}
+
 .libraryCard:hover img,
 .librarySongRow:hover .librarySongThumb {
     filter: brightness(1.06) !important;
@@ -8661,6 +8682,8 @@ body.radioMode #npBtnNext {
     padding: 4px !important;
     min-width: 188px !important;
     pointer-events: auto !important;
+    overscroll-behavior: contain !important;
+    -webkit-overflow-scrolling: touch !important;
 }
 
 .queuePopoverBtn {
@@ -8678,6 +8701,7 @@ body.radioMode #npBtnNext {
     padding: 10px 12px !important;
     cursor: pointer !important;
     text-align: left !important;
+    flex-shrink: 0 !important;
 }
 
 .queuePopoverBtn:hover {
@@ -24507,6 +24531,11 @@ img.icon {
     color: #e07070 !important;
 }
 
+/* Honor hidden even where Settings controls use !important. */
+#settingsView .spotifyApiKeyBlock [hidden] {
+    display: none !important;
+}
+
 #settingsView .spotifyControlToggleRow {
     max-width: none !important;
     padding-top: 0 !important;
@@ -24681,4 +24710,208 @@ html.srovaAndroidApkWebView .nativePlaybackBlocker {
     padding-right: max(18px, env(safe-area-inset-right)) !important;
     padding-bottom: max(18px, env(safe-area-inset-bottom)) !important;
     padding-left: max(18px, env(safe-area-inset-left)) !important;
+}
+
+/* F3: retain the player-bar DAC box when physical availability is
+   unavailable or unknown. Other audio-info empty states are unchanged. */
+#playerBar .audioInfoStack #playerDacName.dacAvailabilityBlank:empty {
+    display: inline-flex !important;
+    width: 104px !important;
+    min-width: 104px !important;
+    height: 20px !important;
+    min-height: 20px !important;
+    align-items: center !important;
+    justify-content: center !important;
+}
+
+
+/* ================================================================
+   W24 ABOUT PAGE PRESENTATION
+   Scope: Settings > About only.
+   Preserve existing version, website and update contracts.
+   ================================================================ */
+
+#settings-tab-panel-about > .settingsAboutSection {
+    max-width: 1160px !important;
+    margin-left: auto !important;
+    margin-right: auto !important;
+}
+
+#settings-tab-panel-about .settingsAboutIntro {
+    max-width: 920px;
+    margin-top: 24px;
+    margin-bottom: 34px;
+}
+
+#settings-tab-panel-about .settingsAboutTagline {
+    margin: 0 0 18px;
+    color: var(--srova-gold);
+    font-family: var(--srova-display);
+    font-size: clamp(22px, 3vw, 32px);
+    font-weight: 300;
+    letter-spacing: 0.055em;
+    line-height: 1.3;
+}
+
+#settings-tab-panel-about .settingsAboutHeading {
+    margin: 32px 0 16px;
+    padding-top: 20px;
+    border-top: 1px solid var(--srova-border);
+    color: var(--srova-gold);
+    font-family: var(--srova-display);
+    font-size: 15px;
+    font-weight: 400;
+    letter-spacing: 0.11em;
+    line-height: 1.5;
+    text-transform: uppercase;
+}
+
+#settings-tab-panel-about .settingsAboutParagraph {
+    max-width: 920px;
+    margin: 0 0 14px;
+    color: var(--srova-cream-dim);
+    font-family: var(--srova-body);
+    font-size: 14px;
+    font-weight: 300;
+    line-height: 1.75;
+    overflow-wrap: break-word;
+}
+
+#settings-tab-panel-about .settingsAboutGrid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+}
+
+#settings-tab-panel-about .settingsAboutFeature {
+    min-width: 0;
+    padding: 18px 20px;
+    border: 1px solid var(--srova-border);
+    background: rgba(201, 168, 76, 0.025);
+    box-sizing: border-box;
+}
+
+#settings-tab-panel-about .settingsAboutFeatureTitle,
+#settings-tab-panel-about .settingsAboutCastTitle {
+    margin: 0 0 10px;
+    color: var(--srova-cream);
+    font-family: var(--srova-display);
+    font-size: 16px;
+    font-weight: 400;
+    letter-spacing: 0.045em;
+    line-height: 1.5;
+}
+
+#settings-tab-panel-about .settingsAboutFeature .settingsAboutParagraph {
+    margin-bottom: 0;
+}
+
+#settings-tab-panel-about .settingsAboutCast {
+    min-width: 0;
+    margin-top: 18px;
+    padding: 24px;
+    border: 1px solid rgba(201, 168, 76, 0.32);
+    background: rgba(201, 168, 76, 0.04);
+    box-sizing: border-box;
+}
+
+#settings-tab-panel-about .settingsAboutCastTitle {
+    color: var(--srova-gold);
+    font-size: 18px;
+}
+
+#settings-tab-panel-about .settingsAboutCastTagline {
+    margin: 0 0 20px;
+    color: var(--srova-cream);
+    font-family: var(--srova-display);
+    font-size: 15px;
+    font-weight: 300;
+    font-style: italic;
+    line-height: 1.6;
+}
+
+#settings-tab-panel-about .settingsAboutCast .settingsAboutFeatureTitle {
+    margin-top: 20px;
+}
+
+#settings-tab-panel-about .settingsAboutCastAudio {
+    margin: 22px 0 10px;
+    color: var(--srova-gold);
+    font-family: var(--srova-display);
+    font-size: 15px;
+    font-weight: 400;
+    letter-spacing: 0.035em;
+    line-height: 1.6;
+}
+
+#settings-tab-panel-about .settingsAboutRelease {
+    max-width: 920px;
+}
+
+#settings-tab-panel-about .settingsAboutReleaseVersion {
+    color: var(--srova-cream);
+    font-family: var(--srova-display);
+    font-size: 14px;
+    letter-spacing: 0.06em;
+    line-height: 1.6;
+}
+
+#settings-tab-panel-about .settingsAboutHighlights {
+    margin: 14px 0 0;
+    padding-left: 22px;
+    color: var(--srova-cream-dim);
+    font-family: var(--srova-body);
+    font-size: 14px;
+    font-weight: 300;
+    line-height: 1.8;
+}
+
+#settings-tab-panel-about .settingsAboutHighlights li {
+    margin-bottom: 5px;
+    padding-left: 3px;
+}
+
+#settings-tab-panel-about .settingsAboutReleaseUnavailable {
+    color: var(--srova-muted);
+    font-family: var(--srova-body);
+    font-size: 13px;
+    line-height: 1.7;
+}
+
+#settings-tab-panel-about .settingsAboutPhilosophy {
+    max-width: 920px;
+    margin: 18px 0 8px;
+    padding-left: 18px;
+    border-left: 2px solid var(--srova-gold);
+    color: var(--srova-cream);
+    font-family: var(--srova-display);
+    font-size: 16px;
+    font-weight: 300;
+    font-style: italic;
+    line-height: 1.7;
+}
+
+@media (max-width: 700px) {
+    #settings-tab-panel-about .settingsAboutGrid {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 12px;
+    }
+
+    #settings-tab-panel-about .settingsAboutFeature {
+        padding: 16px;
+    }
+
+    #settings-tab-panel-about .settingsAboutCast {
+        padding: 18px 16px;
+    }
+
+    #settings-tab-panel-about .settingsAboutParagraph,
+    #settings-tab-panel-about .settingsAboutHighlights {
+        font-size: 13px;
+        line-height: 1.7;
+    }
+
+    #settings-tab-panel-about .settingsAboutHeading {
+        margin-top: 26px;
+    }
 }

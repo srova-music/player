@@ -18,6 +18,16 @@ from services.spotify_runtime_supervisor import (  # noqa: E402
 )
 
 
+
+@pytest.fixture(autouse=True)
+def _pin_modern_wireplumber_profile(monkeypatch):
+    monkeypatch.setattr(
+        SpotifyRuntimeSupervisor,
+        "wireplumber_profile_supported",
+        lambda self: True,
+    )
+
+
 class FakeProcess:
     def __init__(
         self,

@@ -253,6 +253,22 @@ install_srova_headless_rust_audio_core() {
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     source_root="$(cd "$script_dir/.." && pwd)"
 
+    if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
+        # ARM64 release packages may use only this worktree's Rust output.
+        # Never search parent directories or historical runtime locations.
+        rust_audio_so="$PWD/src_rust/rust_audio_core/target/release/librust_audio_core.so"
+
+        if [ ! -f "$rust_audio_so" ] || [ -L "$rust_audio_so" ]; then
+            echo "ERROR: isolated ARM64 audio-core artifact missing"
+            return 1
+        fi
+
+        if ! readelf -h "$rust_audio_so" |
+            grep -Eq 'Machine:[[:space:]]*AArch64'; then
+            echo "ERROR: ARM64 audio core has incorrect ELF architecture"
+            return 1
+        fi
+    else
     for cand in \
         "$PWD/src_rust/rust_audio_core/target/release/librust_audio_core.so" \
         "$PWD/../src_rust/rust_audio_core/target/release/librust_audio_core.so" \
@@ -268,6 +284,7 @@ install_srova_headless_rust_audio_core() {
             break
         fi
     done
+    fi
 
     if [ -z "$rust_audio_so" ]; then
         echo "ERROR: librust_audio_core.so not found for SROVA headless package"
@@ -296,6 +313,19 @@ echo "📂 Copying source files..."
 cp -r src/* "$INSTALL_DIR/"
 # Note: Rust .so files are copied separately below (see sections 2.1 and 2.2)
 if [ -f "version.txt" ]; then cp version.txt "$INSTALL_DIR/"; fi
+
+# W24_ABOUT_GENERATE_BEGIN
+# Generate only inside package staging. Never rewrite tracked UI assets.
+python3 tools/generate_about_release.py \
+    --version "$VERSION" \
+    --changelog CHANGELOG.md \
+    --output "$INSTALL_DIR/ui_web/about_release.json"
+
+python3 tools/generate_about_release.py \
+    --version "$VERSION" \
+    --changelog CHANGELOG.md \
+    --verify "$INSTALL_DIR/ui_web/about_release.json"
+# W24_ABOUT_GENERATE_END
 cp -r icons "$INSTALL_DIR/"
 if [ -d "css" ]; then cp -r css "$INSTALL_DIR/"; fi
 if [ -f "LICENSE" ]; then cp LICENSE "$INSTALL_DIR/"; fi
@@ -320,16 +350,34 @@ if [ "$USE_PY_BINARY" == "1" ]; then
     echo "✅ Bundled Python binary: $INSTALL_DIR/hiresti_app/hiresti_app"
 fi
 
+build_srova_native_release() {
+    local manifest="$1"
+
+    if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
+        cargo build --locked --manifest-path "$manifest" --release
+    else
+        cargo build --manifest-path "$manifest" --release
+    fi
+}
+
 # 2.1 Build and bundle Rust visualizer core shared library (libviz_core.so)
 if [ -f "src_rust/rust_viz_core/Cargo.toml" ]; then
     if command -v cargo &> /dev/null; then
         echo "🦀 Building Rust visualizer core..."
-        cargo build --manifest-path src_rust/rust_viz_core/Cargo.toml --release
+        build_srova_native_release src_rust/rust_viz_core/Cargo.toml
         RUST_SO="src_rust/rust_viz_core/target/release/libviz_core.so"
         if [ ! -f "$RUST_SO" ]; then
             echo "Error: Rust build finished but $RUST_SO not found."
             exit 1
         fi
+        if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
+            if ! readelf -h "$RUST_SO" |
+                grep -Eq 'Machine:[[:space:]]*AArch64'; then
+                echo "ERROR: visualizer Rust core is not ARM64"
+                exit 1
+            fi
+        fi
+
         mkdir -p "$INSTALL_DIR/src_rust/rust_viz_core/target/release"
         cp "$RUST_SO" "$INSTALL_DIR/src_rust/rust_viz_core/target/release/"
         echo "✅ Bundled Rust core: $RUST_SO"
@@ -342,12 +390,20 @@ fi
 if [ -f "src_rust/rust_audio_core/Cargo.toml" ]; then
     if command -v cargo &> /dev/null; then
         echo "🦀 Building Rust audio core..."
-        cargo build --manifest-path src_rust/rust_audio_core/Cargo.toml --release
+        build_srova_native_release src_rust/rust_audio_core/Cargo.toml
         RUST_AUDIO_SO="src_rust/rust_audio_core/target/release/librust_audio_core.so"
         if [ ! -f "$RUST_AUDIO_SO" ]; then
             echo "Error: Rust audio build finished but $RUST_AUDIO_SO not found."
             exit 1
         fi
+        if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
+            if ! readelf -h "$RUST_AUDIO_SO" |
+                grep -Eq 'Machine:[[:space:]]*AArch64'; then
+                echo "ERROR: audio Rust core is not ARM64"
+                exit 1
+            fi
+        fi
+
         mkdir -p "$INSTALL_DIR/src_rust/rust_audio_core/target/release"
         cp "$RUST_AUDIO_SO" "$INSTALL_DIR/src_rust/rust_audio_core/target/release/"
         echo "✅ Bundled Rust audio core: $RUST_AUDIO_SO"
@@ -518,8 +574,15 @@ fi
 echo "📦 Bundling Python dependencies..."
 mkdir -p "$INSTALL_DIR/libs"
 
-PYTHON_BUNDLE_LOCK="${SROVA_PYTHON_BUNDLE_LOCK:-packaging/python-bundle-requirements.lock}"
-STRICT_PYTHON_BUNDLE="${SROVA_STRICT_PYTHON_BUNDLE:-0}"
+# Debian release packages must use the committed dependency lock.
+# A locally installed Python package is not a release-build fallback.
+if [[ "$TYPE" == "deb" || "$TYPE" == "all" ]]; then
+    PYTHON_BUNDLE_LOCK="packaging/python-bundle-requirements.lock"
+    STRICT_PYTHON_BUNDLE=1
+else
+    PYTHON_BUNDLE_LOCK="${SROVA_PYTHON_BUNDLE_LOCK:-packaging/python-bundle-requirements.lock}"
+    STRICT_PYTHON_BUNDLE="${SROVA_STRICT_PYTHON_BUNDLE:-0}"
+fi
 
 if [ ! -s "$PYTHON_BUNDLE_LOCK" ]; then
     echo "ERROR: Python bundle lock missing or empty: $PYTHON_BUNDLE_LOCK"
@@ -596,6 +659,25 @@ for mod in modules:
 
 print("Copied local modules:", ", ".join(copied) if copied else "(none)")
 PY
+fi
+
+# AMD64 Debian portable-Python policy, retained from final V2.0.
+# Install all committed pins first; exclude only manifest-owned packages
+# explicitly supplied by Debian. Other architectures and formats retain
+# their existing dependency-bundling behavior.
+if [[ "$DEB_ARCH" == "amd64" &&       ( "$TYPE" == "deb" || "$TYPE" == "all" ) ]]; then
+    echo "Pruning Debian-supplied Python packages from AMD64 bundle..."
+    python3 packaging/amd64/prune_system_python_bundle.py \
+        "$INSTALL_DIR/libs" "$PYTHON_BUNDLE_LOCK"
+fi
+
+# ARM64 Debian uses the same accepted manifest-driven portability policy.
+# Debian provides Pillow and charset-normalizer; all other locked
+# portable distributions remain bundled. Do not affect AMD64 or RPM.
+if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
+    echo "Pruning Debian-supplied Python packages from ARM64 bundle..."
+    python3 packaging/amd64/prune_system_python_bundle.py \
+        "$INSTALL_DIR/libs" "$PYTHON_BUNDLE_LOCK"
 fi
 
 # Keep RPM shebang checks happy: avoid /usr/bin/env python triggering brp-mangle-shebangs errors
@@ -696,6 +778,22 @@ finalize_deb_headless_payload() {
             return 1
         fi
     done
+
+
+    # W24_ABOUT_PACKAGE_VERIFY_BEGIN
+    # Verify the final canonical Debian runtime, not only staging.
+    local about_release_asset="$SROVA_INSTALL_DIR/ui_web/about_release.json"
+
+    if [ ! -s "$about_release_asset" ]; then
+        echo "ERROR: packaged About release data missing" >&2
+        return 1
+    fi
+
+    python3 tools/generate_about_release.py \
+        --version "$VERSION" \
+        --changelog CHANGELOG.md \
+        --verify "$about_release_asset" || return 1
+    # W24_ABOUT_PACKAGE_VERIFY_END
 
     # Permanent packaging invariant: each required native runtime library
     # must appear exactly once in the completed Debian payload.
@@ -1158,7 +1256,7 @@ Depends: python3, python3-cryptography, python3-gi, python3-gi-cairo, python3-ca
 Maintainer: $MAINTAINER
 Homepage: https://srova.music/
 Description: $DESCRIPTION
- $DISPLAY_NAME is a headless audiophile player for Local Music, TIDAL, and Internet Radio.
+ $DISPLAY_NAME is a headless audiophile player for Local Music, TIDAL, Qobuz, and Internet Radio.
 EOF
     install_srova_headless_files
     install_srova_headless_rust_audio_core
@@ -1201,7 +1299,7 @@ Depends: python3, python3-cryptography, python3-gi, python3-gi-cairo, python3-ca
 Maintainer: $MAINTAINER
 Homepage: https://srova.music/
 Description: $DESCRIPTION
- $DISPLAY_NAME is a headless audiophile player for Local Music, TIDAL, and Internet Radio.
+ $DISPLAY_NAME is a headless audiophile player for Local Music, TIDAL, Qobuz, and Internet Radio.
 EOF
     install_srova_headless_files
     install_srova_headless_rust_audio_core
