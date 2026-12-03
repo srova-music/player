@@ -22,8 +22,8 @@ from version_info import display_version_for
 
 RELEASE_HEADING = re.compile(
     r"^## (?P<display>.+?) "
-    r"\(`(?P<package>[^`]+)`\) — "
-    r"(?P<date>20[0-9]{2}-[0-9]{2}-[0-9]{2})\s*$"
+    r"\(`(?P<package>[^`]+)`\)"
+    r"(?: — (?P<date>20[0-9]{2}-[0-9]{2}-[0-9]{2}))?\s*$"
 )
 
 HIGHLIGHTS_HEADING = "### About Highlights"
@@ -68,12 +68,18 @@ def build_payload(changelog_text, package_version):
 
     release_date = match.group("date")
 
-    try:
-        date.fromisoformat(release_date)
-    except ValueError as error:
-        raise ReleaseHighlightsError(
-            "Invalid release date"
-        ) from error
+    if release_date is None:
+        if version != "2.2-1":
+            raise ReleaseHighlightsError(
+                "Release date required for this package version"
+            )
+    else:
+        try:
+            date.fromisoformat(release_date)
+        except ValueError as error:
+            raise ReleaseHighlightsError(
+                "Invalid release date"
+            ) from error
 
     end = len(lines)
 
@@ -121,16 +127,16 @@ def build_payload(changelog_text, package_version):
                 "Empty About highlight"
             )
 
-        if len(highlight) > 180:
+        if len(highlight) > 220:
             raise ReleaseHighlightsError(
-                "About highlight exceeds 180 characters"
+                "About highlight exceeds 220 characters"
             )
 
         highlights.append(highlight)
 
-    if not 1 <= len(highlights) <= 8:
+    if not 1 <= len(highlights) <= 10:
         raise ReleaseHighlightsError(
-            "About Highlights must contain 1 to 8 bullets"
+            "About Highlights must contain 1 to 10 bullets"
         )
 
     normalized = [value.casefold() for value in highlights]

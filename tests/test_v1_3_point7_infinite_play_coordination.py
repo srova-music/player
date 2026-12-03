@@ -45,7 +45,7 @@ def test_generation_coordinator_preserves_all_three_infinite_play_modes(
     prepare_backend(monkeypatch)
     calls = []
 
-    def fake_append(seed_id=None, limit=10, autoplay=False, mode=None, provider=None):
+    def fake_append(seed_id=None, limit=10, autoplay=False, mode=None, provider=None, _tm_ticket=None):
         calls.append(
             {
                 "seed_id": seed_id,
@@ -92,6 +92,16 @@ def test_eos_waits_for_existing_generation_then_plays_first_appended_track(
 ):
     prepare_backend(monkeypatch)
 
+    coordinator = type(backend._TM_COORDINATOR)()
+
+    monkeypatch.setattr(
+        backend,
+        "_TM_COORDINATOR",
+        coordinator,
+    )
+
+    eos_ticket = coordinator.begin_normal("100")
+
     generation_started = threading.Event()
     release_generation = threading.Event()
     append_calls = []
@@ -99,7 +109,7 @@ def test_eos_waits_for_existing_generation_then_plays_first_appended_track(
     proactive_result = {}
     eos_result = {}
 
-    def fake_append(seed_id=None, limit=10, autoplay=False, mode=None, provider=None):
+    def fake_append(seed_id=None, limit=10, autoplay=False, mode=None, provider=None, _tm_ticket=None):
         append_calls.append(
             (seed_id, limit, autoplay, mode, provider)
         )
@@ -114,8 +124,13 @@ def test_eos_waits_for_existing_generation_then_plays_first_appended_track(
             "queue_length": len(backend.PLAY_QUEUE),
         }
 
+    pending_idle_callbacks = []
+
     def fake_idle_add(callback, *args):
-        return callback(*args)
+        # GLib.idle_add schedules work; it does not execute
+        # callbacks while the caller still holds _QUEUE_LOCK.
+        pending_idle_callbacks.append((callback, args))
+        return len(pending_idle_callbacks)
 
     monkeypatch.setattr(
         backend,
@@ -125,7 +140,7 @@ def test_eos_waits_for_existing_generation_then_plays_first_appended_track(
     monkeypatch.setattr(
         backend,
         "play_queue_index",
-        lambda index: played_indexes.append(index),
+        lambda index, _tm_ticket=None: played_indexes.append(index),
     )
     monkeypatch.setattr(backend.GLib, "idle_add", fake_idle_add)
 
@@ -145,6 +160,7 @@ def test_eos_waits_for_existing_generation_then_plays_first_appended_track(
                 limit=10,
                 autoplay=True,
                 mode="similar_artist",
+                _tm_ticket=eos_ticket,
             )
         )
 
@@ -167,6 +183,21 @@ def test_eos_waits_for_existing_generation_then_plays_first_appended_track(
 
     assert not proactive_thread.is_alive()
     assert not eos_thread.is_alive()
+
+    # Execute deferred GLib callbacks only after both
+    # generation threads have released their locks.
+    drained = 0
+
+    while pending_idle_callbacks:
+        drained += 1
+        assert drained <= 8, "Unexpected idle callback loop"
+
+        callback, args = pending_idle_callbacks.pop(0)
+        callback(*args)
+
+    # The already-filled EOS path schedules a transition,
+    # followed by the coordinator-controlled dispatch.
+    assert drained >= 2
 
     # The EOS path must not create Batch B. It should observe Batch A and
     # play its first item.

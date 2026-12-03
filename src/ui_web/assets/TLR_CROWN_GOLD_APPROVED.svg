@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000" role="img" aria-labelledby="title description">
+<title id="title">The Listening Room — Sovereign crown-only emblem</title>
+<desc id="description">A restrained five-finial royal crown: decisive silhouette, bold sweeping arches and a clean polished band. Transparent exterior. Original handcrafted SROVA gold vector artwork.</desc>
+<defs>
+  <linearGradient id="satin" x1="0.04" y1="0.14" x2="0.98" y2="0.72" objectBoundingBox="true">
+    <stop offset="0" stop-color="#7A6028"/>
+    <stop offset="0.18" stop-color="#C9A84C"/>
+    <stop offset="0.39" stop-color="#D8BE70"/>
+    <stop offset="0.54" stop-color="#C9AA60"/>
+    <stop offset="0.78" stop-color="#C9A84C"/>
+    <stop offset="1" stop-color="#7A6028"/>
+  </linearGradient>
+  <linearGradient id="warm" x1="0.0" y1="0.25" x2="1" y2="0.74">
+    <stop offset="0" stop-color="#9D7930"/>
+    <stop offset="0.25" stop-color="#C9A84C"/>
+    <stop offset="0.5" stop-color="#D8BE70"/>
+    <stop offset="0.75" stop-color="#C9A84C"/>
+    <stop offset="1" stop-color="#92712D"/>
+  </linearGradient>
+  <linearGradient id="band" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#D8BE70"/>
+    <stop offset="0.15" stop-color="#C9A84C"/>
+    <stop offset="0.60" stop-color="#A68135"/>
+    <stop offset="0.84" stop-color="#7A6028"/>
+    <stop offset="1" stop-color="#C3A35A"/>
+  </linearGradient>
+</defs>
+
+<g id="rear-standards" fill="none" stroke-linejoin="round" stroke-linecap="round">
+  <path d="M125 356 L189 645 M294 288 L335 607 M500 192 L500 596 M706 288 L665 607 M875 356 L811 645" stroke="#7A6028" stroke-width="43"/>
+  <path d="M125 354 L187 631 M294 289 L330 593 M500 193 L500 574 M706 289 L670 593 M875 354 L813 631" stroke="url(#satin)" stroke-width="31"/>
+</g>
+<g id="royal-arches">
+  <path d="M125 377 C190 489 240 618 347 610 C418 602 471 394 500 299 C529 394 582 602 653 610 C760 618 810 489 875 377" fill="none" stroke="#7A6028" stroke-width="72" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M125 377 C190 489 240 618 347 610 C418 602 471 394 500 299 C529 394 582 602 653 610 C760 618 810 489 875 377" fill="none" stroke="url(#warm)" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M148 405 C231 555 282 640 348 625 C421 601 478 424 500 340 C522 424 579 601 652 625 C718 640 769 555 852 405" fill="none" stroke="#D8BE70" stroke-opacity=".52" stroke-width="7" stroke-linecap="round"/>
+</g>
+<g id="terminals"><g transform="translate(125 328) scale(0.79)" class="hand-cut-lozenge">
+ <path d="M0 -47 C9 -21 19 -12 37 0 C19 11 9 22 0 47 C-9 22 -19 11 -37 0 C-19 -12 -9 -21 0 -47 Z" fill="url(#warm)"/>
+ <path d="M0 -36 L0 29" stroke="#D8BE70" stroke-opacity="0.4" stroke-width="4" stroke-linecap="round"/>
+ </g><g transform="translate(294 257) scale(0.86)" class="hand-cut-lozenge">
+ <path d="M0 -47 C9 -21 19 -12 37 0 C19 11 9 22 0 47 C-9 22 -19 11 -37 0 C-19 -12 -9 -21 0 -47 Z" fill="url(#warm)"/>
+ <path d="M0 -36 L0 29" stroke="#D8BE70" stroke-opacity="0.4" stroke-width="4" stroke-linecap="round"/>
+ </g><g transform="translate(500 171) scale(1.08)" class="hand-cut-lozenge">
+ <path d="M0 -47 C9 -21 19 -12 37 0 C19 11 9 22 0 47 C-9 22 -19 11 -37 0 C-19 -12 -9 -21 0 -47 Z" fill="url(#warm)"/>
+ <path d="M0 -36 L0 29" stroke="#D8BE70" stroke-opacity="0.4" stroke-width="4" stroke-linecap="round"/>
+ </g><g transform="translate(706 257) scale(0.86)" class="hand-cut-lozenge">
+ <path d="M0 -47 C9 -21 19 -12 37 0 C19 11 9 22 0 47 C-9 22 -19 11 -37 0 C-19 -12 -9 -21 0 -47 Z" fill="url(#warm)"/>
+ <path d="M0 -36 L0 29" stroke="#D8BE70" stroke-opacity="0.4" stroke-width="4" stroke-linecap="round"/>
+ </g><g transform="translate(875 328) scale(0.79)" class="hand-cut-lozenge">
+ <path d="M0 -47 C9 -21 19 -12 37 0 C19 11 9 22 0 47 C-9 22 -19 11 -37 0 C-19 -12 -9 -21 0 -47 Z" fill="url(#warm)"/>
+ <path d="M0 -36 L0 29" stroke="#D8BE70" stroke-opacity="0.4" stroke-width="4" stroke-linecap="round"/>
+ </g></g>
+<g id="crown-band">
+ <path d="M183 676 Q500 730 817 676 L806 753 Q500 816 194 753 Z" fill="url(#band)" stroke="#896827" stroke-width="5"/>
+ <path d="M194 686 Q500 738 806 686" fill="none" stroke="#D8BE70" stroke-width="9" stroke-linecap="round"/>
+ <path d="M201 736 Q500 789 799 736" fill="none" stroke="#765920" stroke-width="8" stroke-opacity=".75" stroke-linecap="round"/>
+</g>
+</svg>

@@ -79,12 +79,20 @@ class QueueRemoveCurrentTests(unittest.TestCase):
             'removed_current = _queue_remove_active_index_locked(idx)',
             route,
         )
+        # TM-31A: current-track deletion is arbitrated by the shared
+        # playback coordinator; the stop callback is not unconditional.
         self.assertIn(
-            '_finalize_end_of_queue_playback("Current queue item removed")',
+            'outcome = _TM_COORDINATOR.apply_normal_collection_action(',
             route,
         )
+        self.assertRegex(
+            route,
+            r'stop_transport\s*=\s*lambda\s*:\s*'
+            r'_finalize_end_of_queue_playback\s*\(\s*'
+            r'"Current queue item removed"\s*\)',
+        )
         self.assertIn(
-            '"stopped": removed_current',
+            '"stopped": outcome["stopped"]',
             route,
         )
 

@@ -1,5 +1,44 @@
 # SROVA Changelog
 
+## 2.2 (`2.2-1`)
+
+### About Highlights
+
+- Introducing TLR — The Listening Room: An intelligent, evolving collection of recently played music from TIDAL, Qobuz and My Music, with Keep, Remove, Auto-Play and selectable collection sizes of 20, 50 or 100 recordings.
+- Golden Glow: Distinctive visual identification of TLR playback across the SROVA interface.
+- Smarter Infinite Play: Automatically follows the last successfully played streaming service, eliminating the need for manual switching between TIDAL and Qobuz when available.
+- Improved Audio Engine: Substantial improvements to playback stability, reliability and audio continuity across all music sources.
+- Opening-Audio Protection: Improved DAC initialization to protect against clipping at the beginning of recordings.
+- Improved Bit-Perfect Playback: Strengthened audio integrity and exclusive DAC handling.
+- Improved CUE Support: Integration of CUE recordings with The Listening Room.
+- Improved Queue Management: Refinements to Play Queue and cross-source playback transitions.
+- User Interface Refinements: Improved navigation, responsive layouts, drag-and-drop feedback and visual consistency.
+- General Stability Improvements and Bug Fixes.
+
+## 2.2 (`2.2-1~tmaccept7`) — 2026-11-11
+
+Private AMD64 Elementary OS acceptance candidate.
+Not a public SROVA release.
+
+### About Highlights
+
+- The Listening Room: a living recently played music collection.
+- Strict natural-listen qualification, including accepted CUE recording support.
+- Approved SROVA Gold crown, ambient glow and playback-origin presentation.
+- Centre-origin feathered radial transition into The Listening Room.
+- Complementary radial dissolve when leaving The Listening Room.
+- Refined sticky header, search navigation and drag feedback.
+- Qobuz metadata presentation and continuous shared player-bar behaviour.
+
+### Acceptance Scope
+
+- Evaluate Option 2B's 420-ms entrance and 320-ms exit.
+- Verify stationary leather bands and player-bar continuity.
+- Verify Gold mnemonic and frontend polish.
+- Verify normal playback and HTTP Pause/Resume.
+- Preserve the existing Listening Room collection through upgrade.
+
+
 ## 2.1 (`2.1-1`) — 2026-10-22
 
 Version 2.1 strengthens DAC availability, Spotify Connect integration,

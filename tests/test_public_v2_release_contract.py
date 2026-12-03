@@ -11,9 +11,11 @@ def read(relative):
     return (ROOT / relative).read_text(encoding="utf-8")
 
 
-def test_public_v2_historical_package_identity():
-    # Verify V2.0 independently of the current release version.
-    assert build_version_payload("2.0-1") == {
+def test_public_v2_package_identity():
+    package = read("version.txt").strip()
+
+    assert package == "2.0-1"
+    assert build_version_payload(package) == {
         "package_version": "2.0-1",
         "display_version": "2.0",
     }
@@ -73,7 +75,7 @@ def test_public_v2_appstream_history():
         for item in releases.findall("release")
     ]
 
-    assert ("2.0-1", "2026-09-25") in rows
+    assert rows[0] == ("2.0-1", "2026-09-25")
     assert ("1.4-1", "2026-08-28") in rows
 
 

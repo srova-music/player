@@ -17,14 +17,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::{CStr, CString};
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
+use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod dsp;
 
@@ -35,6 +37,54 @@ static PW_INIT: Once = Once::new();
 const SPECTRUM_BANDS_MAX: usize = 128;
 const SPECTRUM_RING_CAP: usize = 512;
 const PIPEWIRE_CARD_PROFILE_TARGET_PREFIX: &str = "pwcardprofile:";
+const PIPEWIRE_METADATA_TIMEOUT: Duration = Duration::from_millis(250);
+
+fn wait_pipewire_sync(
+    deadline: Instant,
+    done: &Cell<bool>,
+    error: &Cell<Option<i32>>,
+    mut iterate: impl FnMut(Duration) -> i32,
+) -> Result<(), String> {
+    loop {
+        if let Some(rc) = error.get() {
+            return Err(format!("pw core error: {rc}"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(1) {
+            return Err("pw metadata deadline expired".into());
+        }
+        if done.get() {
+            return Ok(());
+        }
+        let rc = iterate(remaining);
+        if rc < 0 && rc != -libc::EINTR {
+            return Err(format!("pw loop iterate: {rc}"));
+        }
+    }
+}
+
+fn pipewire_metadata_sync(
+    core: &pw::core::Core, mainloop: &PwMainLoop, deadline: Instant,
+) -> Result<(), String> {
+    let done = Rc::new(Cell::new(false));
+    let error = Rc::new(Cell::new(None));
+    let done_event = done.clone();
+    let error_event = error.clone();
+    let pending = core.sync(0).map_err(|e| format!("pw sync: {e}"))?;
+    let _listener = core.add_listener_local()
+        .done(move |id, seq| {
+            if id == pw::core::PW_ID_CORE && seq == pending {
+                done_event.set(true);
+            }
+        })
+        .error(move |_, _, rc, _| error_event.set(Some(rc)))
+        .register();
+    wait_pipewire_sync(deadline, &done, &error, |remaining| mainloop.loop_().iterate(remaining))
+}
+
+fn observed_pipewire_force_rate(value: Option<&str>) -> Option<i32> {
+    value?.trim().parse::<i32>().ok().filter(|rate| *rate >= 0)
+}
 
 // ---------------------------------------------------------------------------
 // ALSA mmap support
@@ -73,9 +123,22 @@ mod alsa_ffi {
         ) -> c_int;
         pub fn snd_pcm_close(pcm: *mut c_void) -> c_int;
         pub fn snd_pcm_drop(pcm: *mut c_void) -> c_int;
+        pub fn snd_pcm_drain(pcm: *mut c_void) -> c_int;
+        pub fn snd_pcm_poll_descriptors_count(pcm: *mut c_void) -> c_int;
+        pub fn snd_pcm_poll_descriptors(
+            pcm: *mut c_void,
+            pfds: *mut libc::pollfd,
+            space: c_uint,
+        ) -> c_int;
+        pub fn snd_pcm_nonblock(pcm: *mut c_void, nonblock: c_int) -> c_int;
+        pub fn snd_pcm_state(pcm: *mut c_void) -> c_int;
+        pub fn snd_pcm_type(pcm: *mut c_void) -> c_int;
         pub fn snd_pcm_start(pcm: *mut c_void) -> c_int;
         pub fn snd_pcm_recover(pcm: *mut c_void, err: c_int, silent: c_int) -> c_int;
         pub fn snd_pcm_wait(pcm: *mut c_void, timeout: c_int) -> c_int;
+        pub fn snd_pcm_avail_update(pcm: *mut c_void) -> SndPcmSframes;
+        pub fn snd_pcm_resume(pcm: *mut c_void) -> c_int;
+        pub fn snd_pcm_prepare(pcm: *mut c_void) -> c_int;
 
         pub fn snd_pcm_hw_params_malloc(params: *mut *mut c_void) -> c_int;
         pub fn snd_pcm_hw_params_free(params: *mut c_void);
@@ -147,7 +210,26 @@ mod alsa_ffi {
 struct AlsaHandle(*mut std::os::raw::c_void);
 unsafe impl Send for AlsaHandle {}
 
-type ThreadEventQueue = Arc<Mutex<VecDeque<(c_int, String)>>>;
+#[derive(Debug, Clone, Copy)]
+struct MmapFailureOrigin {
+    media: u64,
+    word: u64,
+    attempt_id: u64,
+    veto: bool,
+}
+
+type MmapThreadEvent = (
+    c_int, String, Option<MmapFailureOrigin>,
+);
+
+#[derive(Default)]
+struct MmapThreadEvents {
+    pending: VecDeque<MmapThreadEvent>,
+    failed: bool,
+    reported_attempt: u64,
+}
+
+type ThreadEventQueue = Arc<Mutex<MmapThreadEvents>>;
 type MmapThreadDiagnosticsHandle = Arc<Mutex<MmapThreadDiagnostics>>;
 
 const ALSA_MMAP_RT_PRIORITY_DEFAULT: i32 = 60;
@@ -174,12 +256,105 @@ struct MmapThreadDiagnostics {
 }
 
 fn push_thread_event(queue: &ThreadEventQueue, evt: c_int, msg: impl Into<String>) {
-    if let Ok(mut pending) = queue.lock() {
-        if pending.len() >= 32 {
-            pending.pop_front();
+    if let Ok(mut state) = queue.lock() {
+        if state.pending.len() >= 32 {
+            state.pending.pop_front();
         }
-        pending.push_back((evt, msg.into()));
+        state.pending.push_back((evt, msg.into(), None));
     }
+}
+
+fn publish_mmap_worker_failure(
+    queue: &ThreadEventQueue,
+    owner: Option<&Arc<FatalAttempt>>,
+    media: u64,
+    word: u64,
+    text: String,
+) {
+    // Veto the originating attempt before diagnostic observation.
+    // Do not acquire the Engine's fatal-bus lock at failure time.
+    let attempt_id = owner.map_or(
+        0, |attempt| attempt.notification_id,
+    );
+    let veto = owner.is_some_and(
+        |attempt| attempt.veto_without_diagnostic(),
+    );
+
+    let origin = MmapFailureOrigin {
+        media, word, attempt_id, veto,
+    };
+
+    eprintln!(
+        "[fd02] mmap-worker-failure media={media} word={word} attempt={attempt_id} veto={veto}: {text}"
+    );
+
+    if let Ok(mut state) = queue.lock() {
+        state.failed = true;
+
+        if state.pending.len() >= 32 {
+            state.pending.pop_front();
+        }
+
+        state.pending.push_back((
+            EVT_ERROR, text, Some(origin),
+        ));
+    }
+}
+
+fn take_mmap_worker_notifications(
+    state: &mut MmapThreadEvents,
+    current_id: u64,
+    require_live: bool,
+) -> (Vec<(c_int, String, c_int, u64)>, bool) {
+    let mut notifications = Vec::new();
+
+    while let Some((evt, text, origin)) =
+        state.pending.pop_front()
+    {
+        let (provenance, attempt_id) = match origin {
+            Some(origin) => {
+                let applicable = origin.veto
+                    && current_id != 0
+                    && origin.attempt_id == current_id;
+
+                eprintln!(
+                    "[fd02] mmap-worker-observation media={} word={} origin={} current={} applicable={applicable}",
+                    origin.media, origin.word,
+                    origin.attempt_id, current_id,
+                );
+
+                if applicable {
+                    state.reported_attempt = current_id;
+                    (FD02_NOTIFY_FATAL, origin.attempt_id)
+                } else {
+                    (FD02_NOTIFY_HISTORICAL, origin.attempt_id)
+                }
+            }
+            None if evt == EVT_ERROR => {
+                // Untyped asynchronous errors cannot authenticate
+                // an attempt merely because they are dequeued now.
+                (FD02_NOTIFY_HISTORICAL, 0)
+            }
+            None => (FD02_NOTIFY_ORDINARY, current_id),
+        };
+
+        notifications.push((
+            evt, text, provenance, attempt_id,
+        ));
+    }
+
+    // A dead writer is an independent current output condition,
+    // not a reassignment of its old work-context diagnostic.
+    let unavailable = state.failed
+        && require_live
+        && current_id != 0
+        && state.reported_attempt != current_id;
+
+    if unavailable {
+        state.reported_attempt = current_id;
+    }
+
+    (notifications, unavailable)
 }
 
 fn update_mmap_thread_diagnostics(
@@ -440,6 +615,321 @@ fn mmap_audio_format_from_preference(preferred: &str) -> MmapAudioFormat {
     }
 }
 
+// REM-2N10: output-ready preamble, enabled at 1,000 ms by default for SROVA V2.2.
+// These are DAC output frames, NOT source-media frames. Never alter the music
+// accumulator or GStreamer media timestamps to account for this preamble.
+const REM2N10_PRIME_ENV: &str = "SROVA_REM2N10_STARTUP_SILENCE_MS";
+const REM2N10_MAX_PRIME_MS: u32 = 1_500;
+
+// REM-2N10-G experiment: serialised control transitions invalidate priming even
+// if Pause/Resume happen before the writer next wakes up. Low two bits encode
+// STOP, PLAYING, PAUSED; upper bits count every transition.
+const REM2N10G_STOP: u64 = 0;
+const REM2N10G_PLAYING: u64 = 1;
+const REM2N10G_PAUSED: u64 = 2;
+
+fn rem2n10g_transition(gate: &AtomicU64, new_mode: u64) {
+    let _ = gate.fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+        Some((previous.wrapping_add(4) & !3) | new_mode)
+    });
+}
+
+fn rem2n10g_is_current_play(gate: &AtomicU64, captured: u64) -> bool {
+    captured & 3 == REM2N10G_PLAYING && gate.load(Ordering::Acquire) == captured
+}
+
+fn rem2n10g_preserve_pending_sample(
+    fetched_stop_epoch: u64,
+    current_stop_epoch: u64,
+    current_gate: u64,
+) -> bool {
+    fetched_stop_epoch == current_stop_epoch
+        && matches!(current_gate & 3, REM2N10G_PLAYING | REM2N10G_PAUSED)
+}
+
+fn rem2n10_prime_ms_from_env() -> u32 {
+    match std::env::var(REM2N10_PRIME_ENV) {
+        Err(std::env::VarError::NotPresent) => 1_000,
+        Ok(text) => match text.parse::<u32>() {
+            Ok(ms) if ms <= REM2N10_MAX_PRIME_MS => ms,
+            _ => {
+                eprintln!("[rem2n10] invalid {REM2N10_PRIME_ENV}; primer disabled");
+                0
+            }
+        },
+        Err(_) => {
+            eprintln!("[rem2n10] non-Unicode {REM2N10_PRIME_ENV}; primer disabled");
+            0
+        }
+    }
+}
+
+fn rem2n10_silence_frames(rate: u32, duration_ms: u32) -> usize {
+    ((rate as u64).saturating_mul(duration_ms as u64) / 1_000) as usize
+}
+
+// Bounded single-period zero buffer: never allocate a second-long PCM block.
+// The callback is the exact sink interface used by AlsaMmapCtx::mmap_write.
+fn rem2n10_submit_silence<E>(
+    rate: u32,
+    duration_ms: u32,
+    period_frames: usize,
+    frame_bytes: usize,
+    mut submit: impl FnMut(&[u8], usize) -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut remaining = rem2n10_silence_frames(rate, duration_ms);
+    let total = remaining;
+    if total == 0 {
+        return Ok(0);
+    }
+    let chunk_frames = period_frames.max(1);
+    let silence = vec![0u8; chunk_frames.saturating_mul(frame_bytes)];
+    while remaining > 0 {
+        let n = remaining.min(chunk_frames);
+        submit(&silence[..n * frame_bytes], n)?;
+        remaining -= n;
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod k3_f1_public_default_tests {
+    use super::{rem2n10_prime_ms_from_env, REM2N10_PRIME_ENV};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::process::Command;
+
+    const CHILD_EXPECTED: &str = "SROVA_K3_F1_TEST_EXPECTED_MS";
+    const CHILD_OK: &str = "K3_F1_RESOLVER_RESULT_OK";
+
+    #[test]
+    #[ignore = "invoked explicitly by the K3 environment contract test"]
+    fn startup_silence_resolver_child() {
+        let expected: u32 = std::env::var(CHILD_EXPECTED)
+            .expect("K3 child expectation missing")
+            .parse()
+            .expect("K3 child expectation invalid");
+        assert_eq!(rem2n10_prime_ms_from_env(), expected);
+        println!("{CHILD_OK}");
+    }
+
+    #[test]
+    fn startup_silence_environment_contract() {
+        // The parent always runs every case, regardless of inherited
+        // test-control variables. Only the dedicated child reads them.
+
+        const INVALID: &str =
+            "[rem2n10] invalid SROVA_REM2N10_STARTUP_SILENCE_MS; primer disabled";
+        const NON_UNICODE: &str =
+            "[rem2n10] non-Unicode SROVA_REM2N10_STARTUP_SILENCE_MS; primer disabled";
+
+        let cases: &[(&str, Option<&[u8]>, u32, Option<&str>)] = &[
+            ("absent", None, 1_000, None),
+            ("explicit_zero", Some(b"0"), 0, None),
+            ("minimum_positive", Some(b"1"), 1, None),
+            ("override_250", Some(b"250"), 250, None),
+            ("override_500", Some(b"500"), 500, None),
+            ("explicit_1000", Some(b"1000"), 1_000, None),
+            ("maximum_minus_one", Some(b"1499"), 1_499, None),
+            ("maximum", Some(b"1500"), 1_500, None),
+            ("above_maximum", Some(b"1501"), 0, Some(INVALID)),
+            ("empty", Some(b""), 0, Some(INVALID)),
+            ("negative", Some(b"-1"), 0, Some(INVALID)),
+            ("invalid_text", Some(b"invalid"), 0, Some(INVALID)),
+            ("decimal", Some(b"1.5"), 0, Some(INVALID)),
+            ("whitespace", Some(b" 1000 "), 0, Some(INVALID)),
+            ("u32_maximum", Some(b"4294967295"), 0, Some(INVALID)),
+            ("u32_overflow", Some(b"4294967296"), 0, Some(INVALID)),
+            ("non_unicode", Some(b"\xff"), 0, Some(NON_UNICODE)),
+        ];
+
+        let executable = std::env::current_exe().unwrap();
+
+        for &(label, raw, expected, warning) in cases {
+            let mut command = Command::new(&executable);
+
+            command
+                .arg("--exact")
+                .arg("k3_f1_public_default_tests::startup_silence_resolver_child")
+                .arg("--ignored")
+                .arg("--nocapture")
+                .env(CHILD_EXPECTED, expected.to_string())
+                .env_remove(REM2N10_PRIME_ENV);
+
+            if let Some(raw) = raw {
+                command.env(
+                    REM2N10_PRIME_ENV,
+                    OsString::from_vec(raw.to_vec()),
+                );
+            }
+
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert!(
+                output.status.success() && stdout.contains(CHILD_OK),
+                "case {label} failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+                output.status,
+            );
+
+            match warning {
+                Some(message) => assert!(
+                    stderr.contains(message),
+                    "case {label}: expected warning missing: {stderr}",
+                ),
+                None => assert!(
+                    !stderr.contains("primer disabled"),
+                    "case {label}: unexpected warning: {stderr}",
+                ),
+            }
+
+            println!("K3_F1_ENV_CASE={label} EFFECTIVE_MS={expected} PASS");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rem2n10_priming_tests {
+    use super::{rem2n10_silence_frames, rem2n10_submit_silence};
+
+    #[test]
+    fn native_rate_changes_recompute_silence_frames() {
+        assert_eq!(rem2n10_silence_frames(44_100, 1_000), 44_100);
+        assert_eq!(rem2n10_silence_frames(96_000, 1_000), 96_000);
+        assert_eq!(rem2n10_silence_frames(44_100, 1_000), 44_100);
+        assert_eq!(rem2n10_silence_frames(96_000, 250), 24_000);
+        assert_eq!(rem2n10_silence_frames(44_100, 250), 11_025);
+        assert_eq!(rem2n10_silence_frames(96_000, 0), 0);
+    }
+
+    #[test]
+    fn three_rate_transitions_preserve_music_bytes_and_order() {
+        let music: &[u8] = &[0x13, 0x59, 0x00, 0xFE, 0x82, 0x55, 0xAB, 0x07];
+        for rate in [44_100, 96_000, 44_100] {
+            let mut submitted = Vec::new();
+            let frames = rem2n10_submit_silence(
+                rate, 1_000, 441, 8,
+                |silence, n| -> Result<(), ()> {
+                    assert_eq!(silence.len(), n * 8);
+                    submitted.extend_from_slice(silence);
+                    Ok(())
+                },
+            ).unwrap();
+            assert_eq!(frames, rate as usize);
+            assert_eq!(submitted.len(), rate as usize * 8);
+            assert!(submitted.iter().all(|v| *v == 0));
+            submitted.extend_from_slice(music);
+            assert_eq!(&submitted[rate as usize * 8..], music);
+        }
+    }
+
+    #[test]
+    fn partial_final_period_remains_frame_aligned() {
+        let mut chunks = Vec::new();
+        let count = rem2n10_submit_silence(
+            44_100, 250, 480, 4,
+            |bytes, frames| -> Result<(), ()> {
+                assert_eq!(bytes.len(), frames * 4);
+                assert!(bytes.iter().all(|v| *v == 0));
+                chunks.push(frames);
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(count, 11_025);
+        assert_eq!(chunks.iter().sum::<usize>(), count);
+        assert_eq!(*chunks.last().unwrap(), 465);
+    }
+
+    #[test]
+    fn submit_error_does_not_claim_a_completed_preamble() {
+        let mut calls = 0usize;
+        let result: Result<usize, i32> = rem2n10_submit_silence(
+            96_000, 1_000, 960, 8,
+            |_bytes, _frames| {
+                calls += 1;
+                if calls == 3 { Err(-32) } else { Ok(()) }
+            },
+        );
+        assert_eq!(result, Err(-32));
+        assert_eq!(calls, 3);
+    }
+}
+
+#[cfg(test)]
+mod rem2n10g_interruption_tests {
+    use super::{
+        rem2n10_submit_silence, rem2n10g_is_current_play,
+        rem2n10g_preserve_pending_sample, rem2n10g_transition,
+        REM2N10G_PAUSED, REM2N10G_PLAYING, REM2N10G_STOP,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn pause_cancels_period_submission_without_writing_music() {
+        let gate = AtomicU64::new(REM2N10G_STOP);
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        let token = gate.load(Ordering::Acquire);
+        let mut accepted = 0usize;
+        let result: Result<usize, i32> = rem2n10_submit_silence(
+            44_100, 1_000, 441, 8,
+            |_zeros, _frames| {
+                if !rem2n10g_is_current_play(&gate, token) {
+                    return Err(-125);
+                }
+                accepted += 1;
+                if accepted == 3 {
+                    rem2n10g_transition(&gate, REM2N10G_PAUSED);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(-125));
+        assert_eq!(accepted, 3);
+        assert!(rem2n10g_preserve_pending_sample(7, 7, gate.load(Ordering::Acquire)));
+    }
+
+    #[test]
+    fn rapid_pause_resume_cannot_revive_old_preamble() {
+        let gate = AtomicU64::new(REM2N10G_STOP);
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        let old_token = gate.load(Ordering::Acquire);
+        rem2n10g_transition(&gate, REM2N10G_PAUSED);
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        assert!(!rem2n10g_is_current_play(&gate, old_token));
+        let new_token = gate.load(Ordering::Acquire);
+        assert!(rem2n10g_is_current_play(&gate, new_token));
+    }
+
+    #[test]
+    fn stop_or_uri_replacement_discards_pending_first_sample() {
+        let gate = AtomicU64::new(REM2N10G_STOP);
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        let originally_fetched_stop_epoch = 3;
+        rem2n10g_transition(&gate, REM2N10G_PAUSED);
+        assert!(rem2n10g_preserve_pending_sample(
+            originally_fetched_stop_epoch, 3, gate.load(Ordering::Acquire)
+        ));
+        rem2n10g_transition(&gate, REM2N10G_STOP);
+        assert!(!rem2n10g_preserve_pending_sample(
+            originally_fetched_stop_epoch, 4, gate.load(Ordering::Acquire)
+        ));
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        assert!(!rem2n10g_preserve_pending_sample(
+            originally_fetched_stop_epoch, 4, gate.load(Ordering::Acquire)
+        ));
+    }
+
+    #[test]
+    fn same_media_resume_can_preserve_first_sample() {
+        let gate = AtomicU64::new(REM2N10G_STOP);
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        rem2n10g_transition(&gate, REM2N10G_PAUSED);
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        assert!(rem2n10g_preserve_pending_sample(3, 3, gate.load(Ordering::Acquire)));
+    }
+}
+
 /// Open ALSA device state for mmap playback.
 struct AlsaMmapCtx {
     pcm: AlsaHandle,
@@ -454,6 +944,8 @@ struct AlsaMmapCtx {
     /// Prevents the RT thread from retrying start indefinitely if the
     /// device is in a persistent error state.
     start_fail_count: u32,
+    // One-shot per ALSA handle: Pause/Resume must not reprime.
+    startup_silence_sent: bool,
     format_label: &'static str,
 }
 
@@ -592,127 +1084,548 @@ impl AlsaMmapCtx {
             primed_frames: 0,
             started: false,
             start_fail_count: 0,
+            startup_silence_sent: false,
             format_label,
         })
     }
 
-    /// Write exactly `frames` frames from `src` (interleaved S32_LE) via mmap.
-    /// Blocks internally via snd_pcm_wait until hardware accepts each chunk.
-    fn mmap_write(&mut self, src: &[u8], frames: usize, stop: &AtomicBool) -> Result<(), i32> {
+    // Prepare a freshly opened ALSA device with native-rate digital zeroes.
+    // This is deliberately before appending the first decoded music sample.
+    // Once finished, Pause/Resume on this handle does not add more silence.
+    fn rem2n10_prime_once(
+        &mut self,
+        duration_ms: u32,
+        cancelled: &impl Fn() -> bool,
+    ) -> MmapWriteReport {
+        let mut report = MmapWriteReport::new();
+        if self.startup_silence_sent || duration_ms == 0 {
+            return report;
+        }
+        report.status = rem2n10_submit_silence(
+            self.rate, duration_ms, self.period_frames, self.frame_bytes,
+            |zeros, frames| {
+                let chunk = self.mmap_write(zeros, frames, cancelled);
+                let invalidated = chunk.progress.invalidated_through.is_some();
+                report.progress.append_primer(chunk.progress)?;
+                chunk.status.and_then(|()| if invalidated { Err(-libc::EPIPE) } else { Ok(()) })
+            },
+        ).map(|_| ());
+        if report.status.is_ok() {
+            if cancelled() {
+                report.status = Err(-libc::ECANCELED);
+            } else {
+                self.startup_silence_sent = true;
+            }
+        }
+        report
+    }
+
+    // One K3 drain request per context, with cancellation checked on each poll.
+    fn rem2n10k_drain_natural(&mut self, budget: Duration, cancelled: &impl Fn() -> bool,
+        fd04: &mut Fd04Drain)
+        -> Result<(), i32> {
         use alsa_ffi::*;
+        check_mmap_cancelled(cancelled)?;
         let pcm = self.pcm.0;
-        let frame_bytes = self.frame_bytes;
-        let mut remaining = frames;
-        let mut src_offset = 0usize;
+        let before = unsafe { snd_pcm_state(pcm) };
+        fd04.before = Some(before);
 
-        while remaining > 0 {
-            if stop.load(Ordering::Relaxed) {
-                return Err(-125);
-            }
-            let mut to_write = remaining as SndPcmUframes;
+        // A live context and one natural-drain request are required.
+        // SETUP without qualified completion remains ambiguous.
+        let pcm_type = unsafe { snd_pcm_type(pcm) };
+        fd04.pcm_type = Some(pcm_type);
+        let mut proof = MmapDrainProof::new(before, pcm_type)?;
 
-            // Obtain pointer into the DMA ring buffer.
-            let mut areas: *const SndPcmChannelArea = std::ptr::null();
-            let mut offset: SndPcmUframes = 0;
-            let rc = unsafe { snd_pcm_mmap_begin(pcm, &mut areas, &mut offset, &mut to_write) };
-            if rc < 0 {
-                let rec = unsafe { snd_pcm_recover(pcm, rc, 1) };
-                if rec < 0 {
-                    return Err(rec);
-                }
-                if Self::recover_requires_restart(rc) {
-                    self.reset_start_sequence();
-                }
-                if stop.load(Ordering::Relaxed) {
-                    return Err(-125);
-                }
-                let wait_rc = unsafe { snd_pcm_wait(pcm, 100) };
-                if wait_rc < 0 {
-                    let wait_rec = unsafe { snd_pcm_recover(pcm, wait_rc, 1) };
-                    if wait_rec < 0 {
-                        return Err(wait_rec);
-                    }
-                    if Self::recover_requires_restart(wait_rc) {
-                        self.reset_start_sequence();
-                    }
-                }
-                continue;
-            }
-            if to_write == 0 {
-                if stop.load(Ordering::Relaxed) {
-                    return Err(-125);
-                }
-                let wait_rc = unsafe { snd_pcm_wait(pcm, 100) };
-                if wait_rc < 0 {
-                    let wait_rec = unsafe { snd_pcm_recover(pcm, wait_rc, 1) };
-                    if wait_rec < 0 {
-                        return Err(wait_rec);
-                    }
-                    if Self::recover_requires_restart(wait_rc) {
-                        self.reset_start_sequence();
-                    }
-                }
-                continue;
+        let mode_rc = unsafe { snd_pcm_nonblock(pcm, 1) };
+        fd04.mode_rc = Some(mode_rc);
+        if mode_rc < 0 {
+            return Err(mode_rc);
+        }
+
+        check_mmap_cancelled(cancelled)?;
+
+        let began = std::time::Instant::now();
+        let rc = unsafe { snd_pcm_drain(pcm) };
+        fd04.drain_rc = Some(rc);
+        let mut first = true;
+
+        loop {
+            check_mmap_cancelled(cancelled)?;
+
+            if began.elapsed() >= budget {
+                return Err(-libc::ETIMEDOUT);
             }
 
-            // Write directly into DMA memory.
-            // snd_pcm_mmap_begin guarantees the returned chunk is contiguous
-            // (to_write <= buffer_frames - offset), so no ring-wrap needed here.
-            // area.first is the bit-offset of the first sample within area.addr;
-            // divide by 8 to get the byte offset (always 0 on standard hardware,
-            // but handle it correctly for non-standard layouts).
-            unsafe {
-                let area = &*areas;
-                let first_byte = area.first as usize / 8;
-                let dst = (area.addr as *mut u8).add(first_byte + offset as usize * frame_bytes);
-                let src_ptr = src.as_ptr().add(src_offset);
-                std::ptr::copy_nonoverlapping(src_ptr, dst, to_write as usize * frame_bytes);
+            let state = unsafe { snd_pcm_state(pcm) };
+            fd04.state = Some(state);
+
+            if first {
+                eprintln!("[pi6-2] drain-first before={before} type={} mode={mode_rc} rc={rc} state={state}", proof.pcm_type);
+                first = false;
             }
 
-            // Advance the application pointer; this signals new data to the USB driver.
-            let committed = unsafe { snd_pcm_mmap_commit(pcm, offset, to_write) };
-            if committed < 0 {
-                let rec = unsafe { snd_pcm_recover(pcm, committed as i32, 1) };
-                if rec < 0 {
-                    return Err(rec);
+            if proof.observe(rc, state)? {
+                check_mmap_cancelled(cancelled)?;
+
+                if began.elapsed() >= budget {
+                    return Err(-libc::ETIMEDOUT);
                 }
-                if Self::recover_requires_restart(committed as i32) {
-                    self.reset_start_sequence();
-                }
-                continue;
+
+                eprintln!("[pi6-2] drain-qualified before={before} type={} rc={rc} state={state} saw_draining={}", proof.pcm_type, proof.saw_draining);
+                return Ok(());
             }
 
-            let committed = committed as usize;
-            src_offset += committed * frame_bytes;
-            remaining -= committed;
-            if !self.started {
-                self.primed_frames = self.primed_frames.saturating_add(committed);
-                // Pre-fill 3 periods before starting.  The extra period absorbs
-                // occasional decode or network jitter spikes without causing an
-                // underrun; the cost is ~1 period of additional start-up latency.
-                let prime_target = self.period_frames.saturating_mul(3).min(self.buffer_frames);
-                if self.primed_frames >= prime_target.max(1) {
-                    let start_rc = unsafe { snd_pcm_start(pcm) };
-                    if start_rc < 0 {
-                        let rec = unsafe { snd_pcm_recover(pcm, start_rc, 1) };
-                        if rec < 0 {
-                            return Err(rec);
+            if began.elapsed() >= budget {
+                return Err(-libc::ETIMEDOUT);
+            }
+
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn mmap_write(&mut self, src: &[u8], frames: usize, cancelled: &impl Fn() -> bool) -> MmapWriteReport {
+        use alsa_ffi::*;
+        let width = self.frame_bytes;
+        if mmap_byte_len(frames, width) != Some(src.len()) {
+            return MmapWriteReport { status: Err(-libc::EINVAL), ..MmapWriteReport::new() };
+        }
+        let pcm = self.pcm.0;
+        let ring = self.buffer_frames;
+        let mut resume_tried = false;
+        self.mmap_write_loop_observed(
+            frames, cancelled,
+            |done, remaining| mmap_copy_commit(pcm, src, width, ring, done, remaining, cancelled),
+            |op| unsafe {
+                match op {
+                    MmapOp::Wait => {
+                        let began = std::time::Instant::now();
+                        let rc = snd_pcm_wait(pcm, 100);
+                        if rc >= 0 && !cancelled() {
+                            let pause = Duration::from_millis(1).saturating_sub(began.elapsed());
+                            if !pause.is_zero() {
+                                thread::sleep(pause);
+                            }
                         }
-                        // recover succeeded but start failed — count consecutive
-                        // failures so the RT thread does not retry forever.
+                        Fd04IoResult::from(rc)
+                    }
+                    MmapOp::Recover(rc) if rc == -libc::ESTRPIPE => {
+                        if resume_tried {
+                            return Fd04IoResult::resume(None);
+                        }
+                        resume_tried = true;
+                        let result = snd_pcm_resume(pcm);
+                        Fd04IoResult::resume(Some(result))
+                    }
+                    MmapOp::Recover(rc) => Fd04IoResult::from(snd_pcm_recover(pcm, rc, 1)),
+                    MmapOp::Prepare => Fd04IoResult::from(snd_pcm_prepare(pcm)),
+                    MmapOp::Start => Fd04IoResult::from(snd_pcm_start(pcm)),
+                }
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn mmap_write_loop(
+        &mut self,
+        frames: usize,
+        cancelled: &impl Fn() -> bool,
+        transfer: impl FnMut(usize, usize) -> MmapChunk,
+        mut io: impl FnMut(MmapOp) -> i32,
+    ) -> MmapWriteReport {
+        self.mmap_write_loop_observed(
+            frames, cancelled, transfer, |op| Fd04IoResult::from(io(op)),
+        )
+    }
+
+    fn mmap_write_loop_observed(
+        &mut self,
+        frames: usize,
+        cancelled: &impl Fn() -> bool,
+        transfer: impl FnMut(usize, usize) -> MmapChunk,
+        io: impl FnMut(MmapOp) -> Fd04IoResult,
+    ) -> MmapWriteReport {
+        let began = std::time::Instant::now();
+        self.mmap_write_loop_observed_with_clock(
+            frames, cancelled, transfer, io, || began.elapsed(),
+        )
+    }
+
+    #[cfg(test)]
+    fn mmap_write_loop_with_clock(
+        &mut self,
+        frames: usize,
+        cancelled: &impl Fn() -> bool,
+        transfer: impl FnMut(usize, usize) -> MmapChunk,
+        mut io: impl FnMut(MmapOp) -> i32,
+        clock: impl Fn() -> Duration,
+    ) -> MmapWriteReport {
+        self.mmap_write_loop_observed_with_clock(
+            frames, cancelled, transfer, |op| Fd04IoResult::from(io(op)), clock,
+        )
+    }
+
+    fn mmap_write_loop_observed_with_clock(
+        &mut self,
+        frames: usize,
+        cancelled: &impl Fn() -> bool,
+        mut transfer: impl FnMut(usize, usize) -> MmapChunk,
+        mut io: impl FnMut(MmapOp) -> Fd04IoResult,
+        clock: impl Fn() -> Duration,
+    ) -> MmapWriteReport {
+        let mut report = MmapWriteReport::new();
+        let budget = mmap_progress_budget(self.buffer_frames, self.rate);
+        let mut last_progress = clock();
+        report.status = (|| {
+            while report.progress.accepted < frames {
+                check_mmap_cancelled(cancelled)?;
+                if clock().saturating_sub(last_progress) >= budget {
+                    return Err(-libc::ETIMEDOUT);
+                }
+                let remaining = frames - report.progress.accepted;
+                let (offered, count) = match transfer(report.progress.accepted, remaining) {
+                    MmapChunk::AccessError(op, raw) => {
+                        let rc = report.progress.transfer_error_rc(op, raw)?;
+                        self.mmap_recover(op, rc, &mut report.progress, true, cancelled, &mut io)?;
+                        self.mmap_wait(&mut report.progress, cancelled, &mut io)?;
+                        continue;
+                    }
+                    MmapChunk::Invalid(rc, begin_rc) => {
+                        if let Some(raw) = begin_rc {
+                            report.progress.note_failure("mmap_begin", i64::from(raw));
+                        }
+                        return Err(rc);
+                    }
+                    MmapChunk::Commit(_, signed) if signed < 0 => {
+                        let rc = report.progress.transfer_error_rc("mmap_commit", signed)?;
+                        self.mmap_recover("mmap_commit", rc, &mut report.progress, true, cancelled, &mut io)?;
+                        if rc == -libc::EAGAIN {
+                            self.mmap_wait(&mut report.progress, cancelled, &mut io)?;
+                        }
+                        continue;
+                    }
+                    MmapChunk::Commit(offered, signed) => {
+                        let count = report.progress.record_commit(remaining, offered, signed)
+                            .map_err(|rc| {
+                                report.progress.note_failure("mmap_commit", signed as i64);
+                                rc
+                            })?;
+                        (offered, count)
+                    }
+                };
+                if count != 0 {
+                    last_progress = clock();
+                }
+                if !self.started {
+                    self.primed_frames = self.primed_frames.saturating_add(count);
+                }
+                check_mmap_cancelled(cancelled)?;
+                if offered == 0 {
+                    self.mmap_wait(&mut report.progress, cancelled, &mut io)?;
+                    continue;
+                }
+                let prime_target = self.period_frames.saturating_mul(3).min(self.buffer_frames);
+                if !self.started && self.primed_frames >= prime_target.max(1) {
+                    let start_rc = io(MmapOp::Start).rc;
+                    if start_rc < 0 {
+                        // Preserve the separate baseline start-failure path.
+                        let stamp = self.mmap_recover(
+                            "start", start_rc, &mut report.progress, false, cancelled, &mut io,
+                        )?;
                         self.start_fail_count = self.start_fail_count.saturating_add(1);
                         if self.start_fail_count >= 5 {
+                            report.progress.fd04_failure = Some(stamp);
                             return Err(start_rc);
                         }
                     } else {
                         self.started = true;
                         self.start_fail_count = 0;
                     }
+                    check_mmap_cancelled(cancelled)?;
+                }
+                if count == 0 {
+                    self.mmap_wait(&mut report.progress, cancelled, &mut io)?;
                 }
             }
+            Ok(())
+        })();
+        report
+    }
+
+    fn mmap_recover(
+        &mut self, op: &'static str, rc: i32, progress: &mut MmapProgress,
+        reset_on_success: bool, cancelled: &impl Fn() -> bool,
+        io: &mut impl FnMut(MmapOp) -> Fd04IoResult,
+    ) -> Result<Fd04RecoveryStamp, i32> {
+        let mut stamp = Fd04RecoveryStamp::operation(op, i64::from(rc), progress.accepted);
+        if let Err(cancel_rc) = check_mmap_cancelled(cancelled) {
+            progress.fd04_failure = Some(stamp);
+            return Err(cancel_rc);
+        }
+        if rc == -libc::EAGAIN {
+            return Ok(stamp);
+        }
+        let may_invalidate = Self::recover_requires_restart(rc) && rc != -libc::ESTRPIPE;
+        if may_invalidate {
+            progress.invalidated_through = Some(progress.accepted);
+        }
+        let recovery = io(MmapOp::Recover(rc));
+        let mut result = recovery.rc;
+        stamp.recovery = Some(recovery);
+        let destructive = may_invalidate || rc == -libc::ESTRPIPE && result < 0 && result != -libc::ESTRPIPE;
+        if rc == -libc::ESTRPIPE && result < 0 {
+            progress.invalidated_through = Some(progress.accepted);
+            if destructive {
+                if let Err(cancel_rc) = check_mmap_cancelled(cancelled) {
+                    progress.fd04_stamp(stamp);
+                    progress.fd04_failure = Some(stamp);
+                    return Err(cancel_rc);
+                }
+                result = io(MmapOp::Prepare).rc;
+                stamp.prepare_rc = Some(result);
+            }
+            progress.fd04_stamp(stamp);
+        } else if may_invalidate {
+            progress.fd04_stamp(stamp);
+        }
+        if result < 0 {
+            progress.fd04_failure = Some(stamp);
+            return Err(result);
+        }
+        if destructive {
+            let failures = self.start_fail_count;
+            self.reset_start_sequence();
+            if !reset_on_success {
+                self.start_fail_count = failures;
+            }
+        }
+        Ok(stamp)
+    }
+
+    fn mmap_wait(
+        &mut self, progress: &mut MmapProgress,
+        cancelled: &impl Fn() -> bool, io: &mut impl FnMut(MmapOp) -> Fd04IoResult,
+    ) -> Result<(), i32> {
+        check_mmap_cancelled(cancelled)?;
+        let rc = io(MmapOp::Wait).rc;
+        if rc < 0 {
+            self.mmap_recover("wait", rc, progress, true, cancelled, io)?;
         }
         Ok(())
     }
+}
+
+
+fn mmap_progress_budget(ring: usize, rate: u32) -> Duration {
+    let ring_ms = (ring as u128 * 1_000).div_ceil(u128::from(rate.max(1)));
+    Duration::from_millis(u64::try_from(ring_ms).unwrap_or(u64::MAX).saturating_add(100))
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MmapOp {
+    Wait,
+    Recover(i32),
+    Prepare,
+    Start,
+}
+
+#[derive(Clone, Copy)]
+enum MmapChunk {
+    AccessError(&'static str, alsa_ffi::SndPcmSframes),
+    Commit(usize, alsa_ffi::SndPcmSframes),
+    Invalid(i32, Option<i32>),
+}
+
+// FD04: diagnostic values never participate in PCM decisions.
+#[derive(Clone, Copy, Debug)]
+struct Fd04IoResult {
+    rc: i32,
+    resume_raw: Option<i32>,
+    called: bool,
+}
+
+impl From<i32> for Fd04IoResult {
+    fn from(rc: i32) -> Self {
+        Self { rc, resume_raw: None, called: true }
+    }
+}
+
+impl Fd04IoResult {
+    fn resume(raw: Option<i32>) -> Self {
+        let rc = match raw {
+            Some(rc) if rc != -libc::EAGAIN => rc,
+            _ => -libc::ESTRPIPE,
+        };
+        Self { rc, resume_raw: raw, called: raw.is_some() }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fd04RecoveryStamp {
+    op: &'static str,
+    op_rc: i64,
+    through: usize,
+    recovery: Option<Fd04IoResult>,
+    prepare_rc: Option<i32>,
+}
+
+impl Fd04RecoveryStamp {
+    fn operation(op: &'static str, op_rc: i64, through: usize) -> Self {
+        Self { op, op_rc, through, recovery: None, prepare_rc: None }
+    }
+}
+
+#[derive(Default)]
+struct MmapProgress {
+    accepted: usize,
+    // One-past-last possibly affected request frame. Some(0) marks a
+    // recovery that could affect earlier requests but no part of this request.
+    invalidated_through: Option<usize>,
+    fd04_first: Option<Fd04RecoveryStamp>,
+    fd04_first_positive: Option<Fd04RecoveryStamp>,
+    // An operation that failed the request without necessarily invalidating
+    // the accepted prefix until the caller retires the music.
+    fd04_failure: Option<Fd04RecoveryStamp>,
+}
+
+impl MmapProgress {
+    fn note_failure(&mut self, op: &'static str, raw: i64) {
+        self.fd04_failure = Some(Fd04RecoveryStamp::operation(op, raw, self.accepted));
+    }
+
+    fn transfer_error_rc(&mut self, op: &'static str, raw: alsa_ffi::SndPcmSframes)
+        -> Result<i32, i32>
+    {
+        i32::try_from(raw).map_err(|_| {
+            self.note_failure(op, raw as i64);
+            -libc::EPROTO
+        })
+    }
+
+    fn fd04_stamp(&mut self, stamp: Fd04RecoveryStamp) {
+        if self.fd04_first.is_none() {
+            self.fd04_first = Some(stamp);
+        }
+        if stamp.through > 0 && self.fd04_first_positive.is_none() {
+            self.fd04_first_positive = Some(stamp);
+        }
+    }
+
+    fn fd04_origin(&self, exposed_before: bool) -> Option<Fd04RecoveryStamp> {
+        if exposed_before {
+            self.fd04_first
+        } else {
+            self.fd04_first_positive
+        }
+    }
+
+    fn record_commit(
+        &mut self, remaining: usize, offered: usize, signed: alsa_ffi::SndPcmSframes,
+    ) -> Result<usize, i32> {
+        let count = usize::try_from(signed).map_err(|_| -libc::EPROTO)?;
+        if count > offered || offered > remaining {
+            return Err(-libc::EPROTO);
+        }
+        self.accepted = self.accepted.checked_add(count).ok_or(-libc::EPROTO)?;
+        Ok(count)
+    }
+
+    fn append_primer(&mut self, chunk: Self) -> Result<(), i32> {
+        if let Some(offset) = chunk.invalidated_through {
+            self.invalidated_through = Some(self.accepted.checked_add(offset).ok_or(-libc::EPROTO)?);
+        }
+        self.accepted = self.accepted.checked_add(chunk.accepted).ok_or(-libc::EPROTO)?;
+        Ok(())
+    }
+}
+
+struct MmapWriteReport {
+    progress: MmapProgress,
+    status: Result<(), i32>,
+}
+
+impl MmapWriteReport {
+    fn new() -> Self {
+        Self { progress: MmapProgress::default(), status: Ok(()) }
+    }
+
+}
+
+fn check_mmap_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), i32> {
+    if cancelled() { Err(-libc::ECANCELED) } else { Ok(()) }
+}
+
+fn mmap_output_owner_live(stopping: bool, word: u64, current_word: u64,
+    media: u64, current_media: u64, gate: u64) -> bool {
+    !stopping && word == current_word && media == current_media
+        && matches!(word & MMAP_FENCE_MASK, MMAP_FENCE_OPEN | MMAP_FENCE_FLUSH_STOP)
+        && matches!(gate & 3, REM2N10G_PLAYING | REM2N10G_PAUSED)
+}
+
+fn mmap_byte_len(frames: usize, width: usize) -> Option<usize> {
+    if width == 0 {
+        return None;
+    }
+    frames.checked_mul(width).filter(|n| *n <= isize::MAX as usize)
+}
+
+fn mmap_copy_commit(
+    pcm: *mut c_void, src: &[u8], width: usize, ring: usize,
+    done: usize, remaining: usize, cancelled: &impl Fn() -> bool,
+) -> MmapChunk {
+    use alsa_ffi::*;
+    let Ok(mut grant) = SndPcmUframes::try_from(remaining) else {
+        return MmapChunk::Invalid(-libc::EINVAL, None);
+    };
+    let mut offset = 0;
+    let mut areas: *const SndPcmChannelArea = ptr::null();
+    let available = unsafe { snd_pcm_avail_update(pcm) };
+    if available < 0 {
+        return MmapChunk::AccessError("avail_update", available);
+    }
+    let rc = unsafe { snd_pcm_mmap_begin(pcm, &mut areas, &mut offset, &mut grant) };
+    if rc < 0 {
+        return MmapChunk::AccessError("mmap_begin", rc.into());
+    }
+    let commit = |frames| unsafe { snd_pcm_mmap_commit(pcm, offset, frames) };
+    if grant == 0 || cancelled() {
+        return MmapChunk::Commit(0, commit(0));
+    }
+    let checked = || {
+        let count = usize::try_from(grant).ok()?;
+        let offset = usize::try_from(offset).ok()?;
+        if rc != 0 || count > remaining || offset.checked_add(count)? > ring || areas.is_null() {
+            return None;
+        }
+        let from = mmap_byte_len(done, width)?;
+        let size = mmap_byte_len(count, width)?;
+        let bytes = src.get(from..from.checked_add(size)?)?;
+        // The context was opened in MMAP_INTERLEAVED mode.
+        let area = unsafe { &*areas };
+        if area.addr.is_null() || area.first % 8 != 0
+            || width.checked_mul(8) != Some(area.step as usize)
+        {
+            return None;
+        }
+        let right = unsafe { &*areas.add(1) };
+        let first = area.first as usize / 8;
+        if !matches!(width, 4 | 8) || right.addr.is_null() || right.first % 8 != 0 || right.step != area.step
+            || (right.addr as usize).checked_add(right.first as usize / 8)?
+                != (area.addr as usize).checked_add(first)?.checked_add(width / 2)?
+        {
+            return None;
+        }
+        let to = first.checked_add(mmap_byte_len(offset, width)?)?;
+        to.checked_add(size).filter(|end| *end <= isize::MAX as usize)?;
+        Some((count, bytes, area.addr.cast::<u8>(), to))
+    };
+    let Some((count, bytes, base, to)) = checked() else {
+        let _ = commit(0);
+        return MmapChunk::Invalid(-libc::EPROTO, Some(rc));
+    };
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(to), bytes.len()) };
+    if cancelled() {
+        return MmapChunk::Commit(0, commit(0));
+    }
+    MmapChunk::Commit(count, commit(grant))
 }
 
 impl Drop for AlsaMmapCtx {
@@ -732,9 +1645,103 @@ impl Drop for AlsaMmapCtx {
 /// Handle held by Engine to manage the mmap writer thread.
 struct MmapSink {
     stop: Arc<AtomicBool>,
+    playback_intent: Arc<AtomicBool>,
+    prime_gate: Arc<AtomicU64>,
+    intake_fence: Arc<MmapIntakeFence>,
+    aggregate: Option<(u64, u64)>,
     events: ThreadEventQueue,
     diagnostics: MmapThreadDiagnosticsHandle,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+// Retain the device during a bounded gap in decoded PCM, never indefinitely.
+// This controls DAC ownership only; it does not synthesize or transform PCM.
+const ALSA_MMAP_SAMPLE_GAP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn mmap_should_retain_alsa_during_sample_gap(
+    playback_intended: bool,
+    elapsed_since_sample: std::time::Duration,
+) -> bool {
+    playback_intended && elapsed_since_sample < ALSA_MMAP_SAMPLE_GAP_GRACE
+}
+
+#[cfg(test)]
+mod mmap_sample_gap_tests {
+    use super::{mmap_should_retain_alsa_during_sample_gap, AudioByteWindow};
+    use std::time::Duration;
+
+    #[test]
+    fn short_gap_during_playback_retains_alsa() {
+        assert!(mmap_should_retain_alsa_during_sample_gap(
+            true,
+            Duration::ZERO,
+        ));
+        assert!(mmap_should_retain_alsa_during_sample_gap(
+            true,
+            Duration::from_millis(1999),
+        ));
+    }
+
+    #[test]
+    fn expired_gap_releases_alsa() {
+        assert!(!mmap_should_retain_alsa_during_sample_gap(
+            true,
+            Duration::from_secs(2),
+        ));
+        assert!(!mmap_should_retain_alsa_during_sample_gap(
+            true,
+            Duration::from_secs(10),
+        ));
+    }
+
+    #[test]
+    fn pause_stop_or_eos_releases_without_grace() {
+        assert!(!mmap_should_retain_alsa_during_sample_gap(
+            false,
+            Duration::ZERO,
+        ));
+        assert!(!mmap_should_retain_alsa_during_sample_gap(
+            false,
+            Duration::from_millis(50),
+        ));
+    }
+    #[test]
+    fn partial_pcm_survives_recoverable_gap_in_order() {
+        let mut accum = AudioByteWindow::with_capacity(16);
+
+        accum.append(&[11, 12, 13, 14, 15, 16]);
+        accum.consume(4);
+
+        assert_eq!(accum.len(), 2);
+
+        let retain = mmap_should_retain_alsa_during_sample_gap(true, Duration::from_millis(100));
+
+        if !retain {
+            accum.clear();
+        }
+
+        accum.append(&[17, 18]);
+
+        assert_eq!(accum.peek_prefix(4), Some(&[15, 16, 17, 18][..]),);
+    }
+
+    #[test]
+    fn stop_cancels_but_expired_gap_preserves_residual_pcm() {
+        use super::MmapMusicProgress;
+        let mut window = AudioByteWindow::with_capacity(16);
+        window.append(&[21, 22, 23]);
+        let mut music = MmapMusicProgress { received: 3, ..Default::default() };
+        let mut context = None;
+        assert!(!mmap_should_retain_alsa_during_sample_gap(true, Duration::from_secs(2)));
+        assert_eq!(super::retire_mmap_output(&mut context, &mut music, false, &|| false), Ok(()));
+        assert_eq!(window.peek_prefix(3), Some(&[21, 22, 23][..]));
+        assert_eq!(music.check(&window, None, 1), Ok(()));
+        music.reject_pending(&mut window, &mut None, 1).unwrap();
+        assert_eq!((window.len(), music.rejected), (0, 3));
+        window.append(&[24, 25]);
+        assert_eq!(window.peek_prefix(2), Some(&[24, 25][..]));
+    }
+
 }
 
 impl std::fmt::Debug for MmapSink {
@@ -838,6 +1845,2939 @@ impl AudioByteWindow {
     }
 }
 
+const MMAP_FENCE_OPEN: u64 = 1;
+const MMAP_FENCE_FLUSHING: u64 = 2;
+const MMAP_FENCE_FLUSH_STOP: u64 = 3;
+const MMAP_FENCE_CLOSED: u64 = 0;
+const MMAP_FENCE_MASK: u64 = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MmapWriterResult {
+    media: u64,
+    word: u64,
+    play: u64,
+    outcome: Result<u64, i32>,
+    completed_ns: u64,
+}
+
+struct CompletionMmapOwner {
+    fence: Arc<MmapIntakeFence>,
+    word: u64,
+    play: u64,
+    eos: gst::Seqnum,
+    revision: u64,
+}
+
+impl CompletionMmapOwner {
+    fn is_current(&self, fence: &Arc<MmapIntakeFence>, play: u64) -> bool {
+        Arc::ptr_eq(&self.fence, fence) && self.play == play
+            && fence.completion_stamp(self.word) == Some((self.eos, self.revision))
+    }
+
+    fn claim(&self, fence: &Arc<MmapIntakeFence>, play: u64) -> bool {
+        if self.revision == 0 || !Arc::ptr_eq(&self.fence, fence) || self.play != play {
+            return false;
+        }
+        let Ok(marker) = fence.pad_eos.lock() else { return false; };
+        if *marker != Some((self.word, self.eos))
+            || fence.pad_eos_revision.load(Ordering::Relaxed) != self.revision
+            || fence.pad_segment.load(Ordering::Acquire) != self.word
+        {
+            return false;
+        }
+        // The marker lock excludes Segment and EOS replacement. The CAS
+        // orders this grant against FlushStart, FlushStop and retirement.
+        fence.word.compare_exchange(
+            self.word, self.word, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok()
+    }
+}
+
+struct CompletionReceipt {
+    id: u64,
+    media: u64,
+    mmap: Option<CompletionMmapOwner>,
+    claimed_effects: u8,
+}
+
+impl CompletionReceipt {
+    fn current_id(&self, media: u64, sink: Option<(&Arc<MmapIntakeFence>, u64)>) -> u64 {
+        if self.media != media {
+            return 0;
+        }
+        match (&self.mmap, sink) {
+            (Some(owner), Some((fence, play))) if owner.is_current(fence, play) => self.id,
+            (None, None) => self.id,
+            _ => 0,
+        }
+    }
+
+    fn claim(&mut self, id: u64, media: u64, sink: Option<(&Arc<MmapIntakeFence>, u64)>,
+             effect: u32) -> bool {
+        let Some(bit) = 1u8.checked_shl(effect) else { return false; };
+        if id != self.id || media != self.media || self.claimed_effects & bit != 0 {
+            return false;
+        }
+        let current = match (&self.mmap, sink) {
+            (Some(owner), Some((fence, play))) => owner.claim(fence, play),
+            (None, None) => true,
+            _ => false,
+        };
+        if current {
+            self.claimed_effects |= bit;
+        }
+        current
+    }
+}
+
+#[derive(Default)]
+struct CompletionDelivery {
+    last_id: u64,
+    receipt: Option<CompletionReceipt>,
+}
+
+impl std::fmt::Debug for CompletionDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompletionDelivery")
+            .field("last_id", &self.last_id)
+            .field("receipt_id", &self.receipt.as_ref().map(|receipt| receipt.id))
+            .finish()
+    }
+}
+
+impl CompletionDelivery {
+    fn invalidate(&mut self) {
+        self.receipt = None;
+    }
+
+    fn publish(&mut self, media: u64, mmap: Option<CompletionMmapOwner>) {
+        self.invalidate();
+        if let Some(id) = self.last_id.checked_add(1) {
+            self.last_id = id;
+            self.receipt = Some(CompletionReceipt { id, media, mmap, claimed_effects: 0 });
+        }
+    }
+}
+
+
+// FD02: An attempt's fatal publication and successful terminal commitment
+// must share one ordering point. Error observation must not remove the veto.
+//
+// Attempt ownership is supplied by the producer/lifecycle binding, not
+// inferred by this arbiter from the currently observed media epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FatalAttemptPhase {
+    Open,
+    Fatal,
+    Committed,
+    Retired,
+}
+
+#[derive(Debug)]
+struct FatalAttemptState {
+    phase: FatalAttemptPhase,
+    pending: std::collections::VecDeque<(c_int, String)>,
+}
+
+#[derive(Debug)]
+struct FatalAttempt {
+    notification_id: u64,
+    state: Mutex<FatalAttemptState>,
+}
+
+static FD02_NEXT_NOTIFICATION_ATTEMPT: AtomicU64 =
+    AtomicU64::new(1);
+
+const FD02_FATAL_DIAGNOSTIC_LIMIT: usize = 64;
+
+fn retain_fatal_diagnostic<T>(
+    pending: &mut VecDeque<T>,
+    diagnostic: T,
+) {
+    // Preserve the first applicable errors. Every bus publication
+    // continues to retain its full text in the publication log.
+    // Diagnostic capacity must never clear the fatal phase.
+    if pending.len() < FD02_FATAL_DIAGNOSTIC_LIMIT {
+        pending.push_back(diagnostic);
+    } else {
+        eprintln!(
+            "[fd02] fatal-diagnostic retention limit reached; publication logged"
+        );
+    }
+}
+
+impl FatalAttempt {
+    fn is_retired(&self) -> bool {
+        self.state.lock().map(|state| {
+            state.phase == FatalAttemptPhase::Retired
+        }).unwrap_or(false)
+    }
+
+    fn is_committed(&self) -> bool {
+        self.state.lock().map(|state| {
+            state.phase == FatalAttemptPhase::Committed
+        }).unwrap_or(false)
+    }
+
+    fn new() -> Self {
+        Self {
+            notification_id: FD02_NEXT_NOTIFICATION_ATTEMPT
+                .fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |value| value.checked_add(1),
+                )
+                .expect("native notification attempt identity exhausted"),
+            state: Mutex::new(FatalAttemptState {
+                phase: FatalAttemptPhase::Open,
+                pending: std::collections::VecDeque::new(),
+            }),
+        }
+    }
+
+    // Called at the native publication boundary with originating ownership.
+    fn publish_fatal(&self, diagnostic: String) -> bool {
+        self.publish_classified_fatal(
+            FD02_NOTIFY_FATAL, diagnostic,
+        )
+    }
+
+    fn publish_unresolved(&self, diagnostic: String) -> bool {
+        self.publish_classified_fatal(
+            FD02_NOTIFY_UNRESOLVED, diagnostic,
+        )
+    }
+
+    fn publish_classified_fatal(
+        &self,
+        provenance: c_int,
+        diagnostic: String,
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+
+        match state.phase {
+            FatalAttemptPhase::Open | FatalAttemptPhase::Fatal => {
+                state.phase = FatalAttemptPhase::Fatal;
+                retain_fatal_diagnostic(
+                    &mut state.pending,
+                    (provenance, diagnostic),
+                );
+                true
+            }
+            FatalAttemptPhase::Committed | FatalAttemptPhase::Retired => false,
+        }
+    }
+
+    // Observation consumes the diagnostic, not the fatal eligibility veto.
+    fn observe_classified_fatal(&self)
+        -> Option<(c_int, String)>
+    {
+        let mut state = self.state.lock().ok()?;
+
+        if state.phase != FatalAttemptPhase::Fatal {
+            return None;
+        }
+
+        state.pending.pop_front()
+    }
+
+    #[cfg(test)]
+    fn observe_fatal(&self) -> Option<String> {
+        self.observe_classified_fatal()
+            .map(|(_, text)| text)
+    }
+
+    // The supplied operation performs the existing native proof checks
+    // and receipt commitment. No GStreamer state calls or application
+    // callbacks may run while holding this arbitration lock.
+    fn veto_without_diagnostic(&self) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+
+        match state.phase {
+            FatalAttemptPhase::Open | FatalAttemptPhase::Fatal => {
+                state.phase = FatalAttemptPhase::Fatal;
+                true
+            }
+            FatalAttemptPhase::Committed | FatalAttemptPhase::Retired => false,
+        }
+    }
+
+    fn try_commit(&self, commit: impl FnOnce() -> bool) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+
+        if state.phase != FatalAttemptPhase::Open {
+            return false;
+        }
+
+        if !commit() {
+            return false;
+        }
+
+        state.phase = FatalAttemptPhase::Committed;
+        true
+    }
+
+    // An old publisher retains its original attempt object. Retirement
+    // cannot make that publisher applicable to a successor.
+    fn retire(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.phase = FatalAttemptPhase::Retired;
+            state.pending.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod fd02_terminal_tests {
+    use super::*;
+
+    #[test]
+    fn mmap_worker_failure_vetoes_origin_before_observation() {
+        let owner = Arc::new(FatalAttempt::new());
+        let queue = Arc::new(Mutex::new(
+            MmapThreadEvents::default(),
+        ));
+
+        publish_mmap_worker_failure(
+            &queue, Some(&owner), 9, 17, "writer failed".into(),
+        );
+
+        assert!(!owner.try_commit(|| true));
+
+        let (events, unavailable) =
+            take_mmap_worker_notifications(
+                &mut queue.lock().unwrap(),
+                owner.notification_id,
+                true,
+            );
+
+        assert_eq!(events, vec![(
+            EVT_ERROR,
+            "writer failed".into(),
+            FD02_NOTIFY_FATAL,
+            owner.notification_id,
+        )]);
+
+        assert!(!unavailable);
+    }
+
+    #[test]
+    fn retired_mmap_failure_is_not_successor_fatal_diagnostic() {
+        let old = Arc::new(FatalAttempt::new());
+        let successor = Arc::new(FatalAttempt::new());
+        let queue = Arc::new(Mutex::new(
+            MmapThreadEvents::default(),
+        ));
+
+        old.retire();
+
+        publish_mmap_worker_failure(
+            &queue, Some(&old), 9, 17, "old failure".into(),
+        );
+
+        let (events, unavailable) =
+            take_mmap_worker_notifications(
+                &mut queue.lock().unwrap(),
+                successor.notification_id,
+                true,
+            );
+
+        assert_eq!(events, vec![(
+            EVT_ERROR,
+            "old failure".into(),
+            FD02_NOTIFY_HISTORICAL,
+            old.notification_id,
+        )]);
+
+        assert!(unavailable);
+
+        // The source diagnostic itself has not vetoed the successor.
+        // Engine separately fences the unavailable live output.
+        assert!(successor.veto_without_diagnostic());
+        assert!(!successor.try_commit(|| true));
+
+        let (again, repeated) =
+            take_mmap_worker_notifications(
+                &mut queue.lock().unwrap(),
+                successor.notification_id,
+                true,
+            );
+
+        assert!(again.is_empty());
+        assert!(!repeated);
+    }
+
+    #[test]
+    fn unattributed_worker_failure_requires_independent_output_fence() {
+        let owner = Arc::new(FatalAttempt::new());
+        let queue = Arc::new(Mutex::new(
+            MmapThreadEvents::default(),
+        ));
+
+        publish_mmap_worker_failure(
+            &queue, None, 9, 17, "unattributed failure".into(),
+        );
+
+        let (events, unavailable) =
+            take_mmap_worker_notifications(
+                &mut queue.lock().unwrap(),
+                owner.notification_id,
+                false,
+            );
+
+        assert_eq!(events[0].2, FD02_NOTIFY_HISTORICAL);
+        assert_eq!(events[0].3, 0);
+        assert!(!unavailable);
+
+        let (events, unavailable) =
+            take_mmap_worker_notifications(
+                &mut queue.lock().unwrap(),
+                owner.notification_id,
+                true,
+            );
+
+        assert!(events.is_empty());
+        assert!(unavailable);
+    }
+
+    #[test]
+    fn late_worker_failure_preserves_committed_terminal_authority() {
+        let owner = Arc::new(FatalAttempt::new());
+        let queue = Arc::new(Mutex::new(
+            MmapThreadEvents::default(),
+        ));
+
+        assert!(owner.try_commit(|| true));
+
+        publish_mmap_worker_failure(
+            &queue, Some(&owner), 9, 17, "late failure".into(),
+        );
+
+        let (events, unavailable) =
+            take_mmap_worker_notifications(
+                &mut queue.lock().unwrap(),
+                owner.notification_id,
+                false,
+            );
+
+        assert_eq!(events[0].2, FD02_NOTIFY_HISTORICAL);
+        assert!(!unavailable);
+        assert!(!owner.veto_without_diagnostic());
+    }
+
+
+    #[test]
+    fn notification_attempt_identity_is_nonzero_and_not_reused() {
+        let first = FatalAttempt::new();
+        let first_id = first.notification_id;
+
+        assert_ne!(first_id, 0);
+
+        first.retire();
+        drop(first);
+
+        let next = FatalAttempt::new();
+
+        assert_ne!(next.notification_id, 0);
+        assert_ne!(next.notification_id, first_id);
+    }
+
+    #[test]
+    fn notification_provenance_separates_history_from_current_fatal() {
+        let mut state = FatalBusState::new();
+
+        // Text cannot confer native initialization authority.
+        let historical =
+            "audio-filter sync failed after set_uri: historical";
+
+        state.inactive_errors.push_back(historical.into());
+
+        let current = state.current.as_ref().unwrap().clone();
+
+        assert!(current.publish_fatal("applicable failure".into()));
+
+        let diagnostics = state.take_provenance_errors();
+
+        assert_eq!(diagnostics, vec![
+            (FD02_NOTIFY_HISTORICAL, 0, historical.into()),
+            (
+                FD02_NOTIFY_FATAL,
+                current.notification_id,
+                "applicable failure".into(),
+            ),
+        ]);
+
+        assert!(state.take_provenance_errors().is_empty());
+        assert!(!current.try_commit(|| true));
+    }
+
+
+    #[test]
+    fn initialization_veto_blocks_receipt_without_duplicate_diagnostic() {
+        let attempt = FatalAttempt::new();
+
+        assert!(attempt.veto_without_diagnostic());
+
+        assert!(attempt.observe_fatal().is_none());
+
+        assert!(!attempt.try_commit(|| {
+            panic!("failed initialization cannot commit a receipt")
+        }));
+    }
+
+    #[test]
+    fn initialization_veto_preserves_independently_committed_effects() {
+        let attempt = FatalAttempt::new();
+
+        assert!(attempt.try_commit(|| true));
+        assert!(!attempt.veto_without_diagnostic());
+    }
+
+    #[test]
+    fn initialization_veto_does_not_poison_independent_successor() {
+        let failed = FatalAttempt::new();
+
+        assert!(failed.veto_without_diagnostic());
+        failed.retire();
+
+        let successor = FatalAttempt::new();
+
+        assert!(!failed.try_commit(|| true));
+        assert!(successor.try_commit(|| true));
+    }
+
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    #[test]
+    fn published_fatal_prevents_success_before_observation() {
+        let attempt = FatalAttempt::new();
+
+        assert!(attempt.publish_fatal("producer failure".into()));
+        assert!(!attempt.try_commit(|| panic!("fatal must veto commit")));
+        assert_eq!(
+            attempt.observe_fatal().as_deref(),
+            Some("producer failure"),
+        );
+    }
+
+    #[test]
+    fn observation_does_not_clear_fatal_veto() {
+        let attempt = FatalAttempt::new();
+
+        assert!(attempt.publish_fatal("HTTP failure".into()));
+        assert_eq!(
+            attempt.observe_fatal().as_deref(),
+            Some("HTTP failure"),
+        );
+        assert_eq!(attempt.observe_fatal(), None);
+        assert!(!attempt.try_commit(|| true));
+    }
+
+    #[test]
+    fn applicable_fatal_diagnostics_remain_ordered() {
+        let attempt = FatalAttempt::new();
+
+        assert!(attempt.publish_fatal("first".into()));
+        assert!(attempt.publish_fatal("second".into()));
+
+        assert_eq!(attempt.observe_fatal().as_deref(), Some("first"));
+        assert_eq!(attempt.observe_fatal().as_deref(), Some("second"));
+        assert_eq!(attempt.observe_fatal(), None);
+        assert!(!attempt.try_commit(|| true));
+    }
+
+    #[test]
+    fn valid_commit_rejects_late_fatal_and_duplicate_success() {
+        let attempt = FatalAttempt::new();
+
+        assert!(attempt.try_commit(|| true));
+        assert!(!attempt.publish_fatal("late failure".into()));
+        assert_eq!(attempt.observe_fatal(), None);
+        assert!(!attempt.try_commit(|| true));
+    }
+
+    #[test]
+    fn failed_native_proof_does_not_commit() {
+        let attempt = FatalAttempt::new();
+
+        assert!(!attempt.try_commit(|| false));
+        assert!(attempt.publish_fatal("applicable failure".into()));
+        assert!(!attempt.try_commit(|| true));
+
+        let clean = FatalAttempt::new();
+        assert!(!clean.try_commit(|| false));
+        assert!(clean.try_commit(|| true));
+    }
+
+    #[test]
+    fn retired_publisher_cannot_contaminate_successor() {
+        let retired = Arc::new(FatalAttempt::new());
+        let publisher = Arc::clone(&retired);
+
+        assert!(retired.publish_fatal("queued old failure".into()));
+        retired.retire();
+
+        let successor = FatalAttempt::new();
+
+        assert!(!publisher.publish_fatal("late old failure".into()));
+        assert_eq!(retired.observe_fatal(), None);
+        assert!(!retired.try_commit(|| true));
+        assert!(successor.try_commit(|| true));
+    }
+
+    #[test]
+    fn concurrent_fatal_and_success_have_one_winner() {
+        for _ in 0..32 {
+            let attempt = Arc::new(FatalAttempt::new());
+            let barrier = Arc::new(Barrier::new(3));
+
+            let error_thread = {
+                let attempt = Arc::clone(&attempt);
+                let barrier = Arc::clone(&barrier);
+
+                thread::spawn(move || {
+                    barrier.wait();
+                    attempt.publish_fatal("concurrent failure".into())
+                })
+            };
+
+            let completion_thread = {
+                let attempt = Arc::clone(&attempt);
+                let barrier = Arc::clone(&barrier);
+
+                thread::spawn(move || {
+                    barrier.wait();
+                    attempt.try_commit(|| true)
+                })
+            };
+
+            barrier.wait();
+
+            let fatal_won = error_thread.join().unwrap();
+            let success_won = completion_thread.join().unwrap();
+
+            assert_ne!(fatal_won, success_won);
+            assert!(!attempt.try_commit(|| true));
+
+            if fatal_won {
+                assert_eq!(
+                    attempt.observe_fatal().as_deref(),
+                    Some("concurrent failure"),
+                );
+            } else {
+                assert_eq!(attempt.observe_fatal(), None);
+            }
+        }
+    }
+}
+
+
+// FD02: Producer membership is recorded at activation/setup, rather
+// than inferred from the media epoch when an error is dequeued.
+//
+// Reused publishers are explicitly ambiguous. A conservative veto
+// for an unresolved error is not authentication of its origin.
+struct FatalProducerBinding {
+    object: glib::WeakRef<gst::Object>,
+    owner: Arc<FatalAttempt>,
+    ambiguous: bool,
+    detached: bool,
+    confirmed_null: bool,
+    seek_retired: bool,
+    seek_prior_ambiguity: Option<bool>,
+    seek_diagnostics: VecDeque<String>,
+}
+
+struct FatalBusState {
+    current: Option<Arc<FatalAttempt>>,
+    producers: Vec<FatalProducerBinding>,
+    inactive_errors: VecDeque<String>,
+    play_failed: bool,
+    seek_previous: Option<Arc<FatalAttempt>>,
+    eos_seqnum: Option<gst::Seqnum>,
+    tentative_eos_seqnum: Option<gst::Seqnum>,
+}
+
+impl std::fmt::Debug for FatalBusState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>)
+        -> std::fmt::Result {
+        f.debug_struct("FatalBusState")
+            .field("has_attempt", &self.current.is_some())
+            .field("producer_count", &self.producers.len())
+            .finish()
+    }
+}
+
+impl FatalBusState {
+    fn new() -> Self {
+        Self {
+            current: Some(Arc::new(FatalAttempt::new())),
+            producers: Vec::new(),
+            inactive_errors: VecDeque::new(),
+            play_failed: false,
+            seek_previous: None,
+            eos_seqnum: None,
+            tentative_eos_seqnum: None,
+        }
+    }
+
+    fn ensure_attempt(&mut self) {
+        if self.current.is_none() {
+            self.producers.retain(|row| row.object.upgrade().is_some());
+            self.current = Some(Arc::new(FatalAttempt::new()));
+        }
+
+        if let Some(owner) = self.current.as_ref() {
+            for row in self.producers.iter_mut() {
+                if row.confirmed_null && !row.detached
+                    && row.owner.is_retired()
+                {
+                    row.owner = owner.clone();
+                    row.ambiguous = false;
+                    row.confirmed_null = false;
+                }
+            }
+        }
+    }
+
+    fn mmap_interval_owner(
+        &self,
+        fence: &MmapIntakeFence,
+        word: u64,
+    ) -> Option<Arc<FatalAttempt>> {
+        if word != 0
+            && matches!(
+                word & MMAP_FENCE_MASK,
+                MMAP_FENCE_OPEN | MMAP_FENCE_FLUSH_STOP
+            )
+            && fence.word() == word
+            && fence.retired_seek_generation.load(Ordering::Acquire)
+                != (word & !MMAP_FENCE_MASK)
+            && self.seek_previous.is_none()
+            && self.tentative_eos_seqnum.is_none()
+        {
+            self.current.clone()
+        } else {
+            None
+        }
+    }
+
+    fn needs_fresh_play(&self) -> bool {
+        self.play_failed || self.current.as_ref()
+            .is_some_and(|owner| owner.is_committed())
+    }
+
+    fn retire(&mut self) {
+        if let Some(owner) = self.current.take() {
+            owner.retire();
+        }
+        // Inactive unresolved errors are not silently discarded.
+        self.play_failed = false;
+        self.seek_previous = None;
+        self.eos_seqnum = None;
+        self.tentative_eos_seqnum = None;
+        for row in self.producers.iter_mut() {
+            row.confirmed_null = false;
+            row.seek_prior_ambiguity = None;
+            row.seek_diagnostics.clear();
+        }
+    }
+
+    // Called only after the enclosing pipeline has completed NULL.
+    // Query GStreamer outside the fatal-bus arbitration lock.
+    fn confirm_null_producers(fatal: &Mutex<Self>) {
+        let candidates = match fatal.lock() {
+            Ok(state) => state.producers.iter()
+                .filter(|row| row.owner.is_retired())
+                .filter_map(|row| {
+                    let object = row.object.upgrade()?;
+                    Some((object, row.owner.clone()))
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => return,
+        };
+
+        for (object, owner) in candidates {
+            let Ok(element) =
+                object.clone().downcast::<gst::Element>()
+            else {
+                continue;
+            };
+
+            let (result, current, pending) =
+                element.state(gst::ClockTime::ZERO);
+
+            if !matches!(
+                result, Ok(gst::StateChangeSuccess::Success)
+            )
+                || current != gst::State::Null
+                || pending != gst::State::VoidPending
+            {
+                continue;
+            }
+
+            if let Ok(mut state) = fatal.lock() {
+                if let Some(row) =
+                    state.producers.iter_mut().find(|row| {
+                        row.object.upgrade().as_ref() == Some(&object)
+                            && Arc::ptr_eq(&row.owner, &owner)
+                            && row.owner.is_retired()
+                    })
+                {
+                    row.confirmed_null = true;
+                }
+            }
+        }
+    }
+
+    fn register(&mut self, source: &gst::Object) {
+        let Some(owner) = self.current.clone() else {
+            return;
+        };
+
+        self.producers.retain(|row| row.object.upgrade().is_some());
+
+        if let Some(row) = self.producers.iter_mut().find(|row| {
+            row.object.upgrade().as_ref() == Some(source)
+        }) {
+            if !Arc::ptr_eq(&row.owner, &owner)
+                || row.seek_retired
+            {
+                // Only an individually confirmed NULL retirement
+                // can establish a clean activation of the same object.
+                row.owner = owner;
+                row.ambiguous = !row.confirmed_null;
+
+                if row.detached {
+                    row.seek_prior_ambiguity = None;
+                    row.seek_diagnostics.clear();
+                }
+            }
+            row.confirmed_null = false;
+            row.seek_retired = false;
+            row.detached = false;
+            return;
+        }
+
+        self.producers.push(FatalProducerBinding {
+            object: source.downgrade(),
+            owner,
+            ambiguous: false,
+            detached: false,
+            confirmed_null: false,
+            seek_retired: false,
+            seek_prior_ambiguity: None,
+            seek_diagnostics: VecDeque::new(),
+        });
+    }
+
+    fn detach(&mut self, source: &gst::Object) {
+        if let Some(row) = self.producers.iter_mut().find(|row| {
+            row.object.upgrade().as_ref() == Some(source)
+        }) {
+            row.detached = true;
+
+            // A migrated producer detached during the transaction
+            // is identifiable outgoing work, not successor work.
+            if row.seek_prior_ambiguity.is_some() {
+                if let Some(previous) = self.seek_previous.as_ref() {
+                    row.owner = previous.clone();
+                    row.ambiguous =
+                        row.seek_prior_ambiguity.unwrap_or(true);
+                    row.seek_diagnostics.clear();
+                }
+            }
+        }
+    }
+
+    fn eos_owner(&self, seqnum: gst::Seqnum)
+        -> Option<Arc<FatalAttempt>>
+    {
+        if let Some(tentative) = self.tentative_eos_seqnum {
+            if seqnum == tentative {
+                return self.current.clone();
+            }
+
+            if self.eos_seqnum.is_none()
+                || self.eos_seqnum == Some(seqnum)
+            {
+                return self.seek_previous.clone();
+            }
+
+            return None;
+        }
+
+        if self.eos_seqnum.is_some()
+            && self.eos_seqnum != Some(seqnum)
+        {
+            return None;
+        }
+
+        self.current.clone()
+    }
+
+    fn begin_seek(&mut self) -> Option<Arc<FatalAttempt>> {
+        let previous = self.current.take();
+        let successor = Arc::new(FatalAttempt::new());
+
+        self.seek_previous = previous.clone();
+
+        if let Some(previous) = previous.as_ref() {
+            for row in self.producers.iter_mut() {
+                if Arc::ptr_eq(&row.owner, previous) && !row.detached {
+                    row.seek_prior_ambiguity = Some(row.ambiguous);
+                    row.seek_diagnostics.clear();
+                    row.owner = successor.clone();
+                    // Same-object work spanning an in-place seek remains
+                    // unresolved, not silently reassigned as owned.
+                    row.ambiguous = true;
+                }
+            }
+        }
+
+        self.current = Some(successor);
+        previous
+    }
+
+    fn finish_seek(
+        &mut self,
+        previous: Option<Arc<FatalAttempt>>,
+        succeeded: bool,
+    ) {
+        self.seek_previous = None;
+        let requested_seqnum = self.tentative_eos_seqnum.take();
+
+        if succeeded {
+            self.eos_seqnum = requested_seqnum;
+
+            for row in self.producers.iter_mut() {
+                if !row.detached
+                    && row.seek_prior_ambiguity.is_some()
+                    && !row.seek_diagnostics.is_empty()
+                {
+                    // The producer remained attached. Its tentative
+                    // errors are unresolved, not authenticated.
+                    if let Some(current) = self.current.as_ref() {
+                        while let Some(text) =
+                            row.seek_diagnostics.pop_front()
+                        {
+                            let _ = current.publish_unresolved(text);
+                        }
+                    }
+                }
+
+                if !row.detached
+                    && row.seek_prior_ambiguity.is_none()
+                {
+                    if let Some(current) = self.current.as_ref() {
+                        while let Some(text) =
+                            row.seek_diagnostics.pop_front()
+                        {
+                            let _ = current.publish_unresolved(text);
+                        }
+                    }
+                }
+
+                // A newly registered producer that detached before
+                // the successful seek resolved must not acquire
+                // successor authority from its tentative owner.
+                if row.detached
+                    && self.current.as_ref().is_some_and(|owner| {
+                        Arc::ptr_eq(&row.owner, owner)
+                    })
+                {
+                    row.seek_retired = true;
+                }
+
+                row.seek_diagnostics.clear();
+                row.seek_prior_ambiguity = None;
+            }
+
+            self.play_failed = false;
+
+            if let Some(previous) = previous {
+                previous.retire();
+            }
+
+            return;
+        }
+
+        let Some(previous) = previous else {
+            self.retire();
+            return;
+        };
+
+        let Some(attempted) = self.current.clone() else {
+            self.current = Some(previous);
+            return;
+        };
+
+        // No successful transport cut: restore the previous
+        // attempt and preserve both sets of applicable diagnostics.
+        let mut carry = VecDeque::new();
+
+        if let Ok(mut new) = attempted.state.lock() {
+            if let Ok(mut old) = previous.state.lock() {
+                if new.phase == FatalAttemptPhase::Fatal {
+                    if matches!(
+                        old.phase,
+                        FatalAttemptPhase::Open | FatalAttemptPhase::Fatal
+                    ) {
+                        old.phase = FatalAttemptPhase::Fatal;
+
+                        while let Some(text) = new.pending.pop_front() {
+                            // Failed seek: preserve the veto and
+                            // diagnostic, but do not authenticate work
+                            // from the rejected tentative attempt.
+                            retain_fatal_diagnostic(
+                                &mut old.pending,
+                                (FD02_NOTIFY_UNRESOLVED, text.1),
+                            );
+                        }
+                    } else {
+                        // Do not undo a committed terminal effect.
+                        // Retain diagnostics that arose during the
+                        // rejected operation for explicit observation.
+                        carry.append(&mut new.pending);
+                    }
+                }
+            }
+        }
+
+        while let Some((_, text)) = carry.pop_front() {
+            retain_fatal_diagnostic(&mut self.inactive_errors, text);
+        }
+
+        for row in self.producers.iter_mut() {
+            if Arc::ptr_eq(&row.owner, &attempted) {
+                if row.detached && row.seek_prior_ambiguity.is_none() {
+                    row.seek_diagnostics.clear();
+                    continue;
+                }
+
+                row.owner = previous.clone();
+
+                // Existing membership is restored exactly.
+                // Newly registered or reattached objects remain
+                // conservative where provenance is unresolved.
+                if row.seek_prior_ambiguity.is_some() {
+                    row.seek_diagnostics.clear();
+                }
+
+                row.ambiguous =
+                    row.seek_prior_ambiguity.take().unwrap_or(true);
+            } else {
+                row.seek_prior_ambiguity = None;
+            }
+        }
+
+        for row in self.producers.iter_mut() {
+            // A new, still-attached tentative producer may affect
+            // the retained output after rejection. Preserve its
+            // diagnostic conservatively, without recovery authority.
+            if !row.detached {
+                while let Some(text) =
+                    row.seek_diagnostics.pop_front()
+                {
+                    let _ = previous.publish_unresolved(text);
+                }
+            } else {
+                row.seek_diagnostics.clear();
+            }
+        }
+
+        attempted.retire();
+        self.current = Some(previous);
+    }
+
+    fn post(
+        &mut self,
+        source: Option<&gst::Object>,
+        text: String,
+    ) -> (&'static str, bool) {
+        // During a tentative seek, preserve errors from existing
+        // producers on the retained attempt. Only still-attached
+        // producers can carry unresolved evidence into a successful
+        // successor. Detachment discards that tentative copy.
+        if let (Some(previous), Some(source)) =
+            (self.seek_previous.as_ref(), source)
+        {
+            if let Some(row) = self.producers.iter_mut().find(|row| {
+                row.object.upgrade().as_ref() == Some(source)
+                    && row.seek_prior_ambiguity.is_some()
+            }) {
+                let veto = previous.publish_unresolved(text.clone());
+
+                if row.detached {
+                    return ("previous-detached", veto);
+                }
+
+                retain_fatal_diagnostic(
+                    &mut row.seek_diagnostics, text,
+                );
+
+                return ("tentative-unresolved", veto);
+            }
+
+            // Newly installed work during a seek has no committed
+            // transaction authority yet.
+            if let Some(row) = self.producers.iter_mut().find(|row| {
+                row.object.upgrade().as_ref() == Some(source)
+                    && self.current.as_ref().is_some_and(|owner| {
+                        Arc::ptr_eq(&row.owner, owner)
+                    })
+            }) {
+                if row.detached {
+                    return ("tentative-detached", false);
+                }
+
+                retain_fatal_diagnostic(
+                    &mut row.seek_diagnostics, text,
+                );
+
+                return ("tentative-unresolved", true);
+            }
+        }
+
+        let binding = source.and_then(|source| {
+            self.producers.iter().find(|row| {
+                row.object.upgrade().as_ref() == Some(source)
+            })
+        });
+
+        if binding.is_some_and(|row| {
+            row.detached && row.seek_retired
+        }) {
+            return ("retired", false);
+        }
+
+        let Some(current) = self.current.as_ref() else {
+            if binding.is_some_and(|row| {
+                row.detached && row.owner.is_retired()
+            }) {
+                return ("retired", false);
+            }
+
+            retain_fatal_diagnostic(&mut self.inactive_errors, text);
+            return ("inactive-unresolved", false);
+        };
+
+        match binding {
+            Some(row) if Arc::ptr_eq(&row.owner, current)
+                && !row.ambiguous =>
+            {
+                ("registered", current.publish_fatal(text))
+            }
+
+            Some(row) if !Arc::ptr_eq(&row.owner, current)
+                && row.detached =>
+            {
+                if row.owner.is_retired() {
+                    ("retired", false)
+                } else {
+                    // A seek transaction is not yet committed.
+                    // Keep an identifiable old producer on its old
+                    // owner until the seek outcome is known.
+                    ("previous-detached", row.owner.publish_fatal(text))
+                }
+            }
+
+            _ => {
+                // Preserve the actual error text and prevent an
+                // unqualified successful terminal decision. This is
+                // deliberately NOT an authenticated successor error.
+                ("unresolved-veto", current.publish_unresolved(text))
+            }
+        }
+    }
+
+    fn take_provenance_errors(&mut self)
+        -> Vec<(c_int, u64, String)>
+    {
+        let mut pending: Vec<(c_int, u64, String)> =
+            self.inactive_errors.drain(..)
+                .map(|text| (FD02_NOTIFY_HISTORICAL, 0, text))
+                .collect();
+
+        if let Some(current) = self.current.as_ref() {
+            while let Some((provenance, text)) =
+                current.observe_classified_fatal()
+            {
+                pending.push((
+                    provenance,
+                    current.notification_id,
+                    text,
+                ));
+            }
+        }
+
+        pending
+    }
+
+    fn take_errors(&mut self) -> Vec<String> {
+        self.take_provenance_errors().into_iter()
+            .map(|(_, _, text)| text)
+            .collect()
+    }
+}
+
+fn reconcile_fd02_seek_stamps(
+    pending: &mut VecDeque<(gst::Message, u64, Arc<FatalAttempt>)>,
+    current: &Arc<FatalAttempt>,
+    _attempted: &Arc<FatalAttempt>,
+    _succeeded: bool,
+) {
+    // Publication already identifies the retained or tentative
+    // segment. Never relabel a rejected seek's EOS as retained.
+    pending.retain(|(_, _, owner)| Arc::ptr_eq(owner, current));
+}
+
+// The application-bus synchronous callback is the publication ordering
+// point. No GStreamer state operation or application callback occurs
+// while the fatal arbitration mutex is held.
+fn publish_fatal_bus_message(
+    fatal: &Mutex<FatalBusState>,
+    msg: &gst::MessageRef,
+) -> bool {
+    let gst::MessageView::Error(err) = msg.view() else {
+        return false;
+    };
+
+    let text = format!(
+        "{} ({:?})",
+        err.error(),
+        err.debug().unwrap_or_else(|| "no-debug".into())
+    );
+
+    let (ownership, veto) = match fatal.lock() {
+        Ok(mut state) => state.post(msg.src(), text.clone()),
+        Err(_) => return false,
+    };
+
+    eprintln!(
+        "[fd02] fatal-publication seq={:?} source={:?} ownership={} veto={} error={}",
+        msg.seqnum(),
+        msg.src().map(|source| source.name()),
+        ownership,
+        veto,
+        text,
+    );
+
+    true
+}
+
+
+#[cfg(test)]
+mod fd02_bus_integration_tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_fatal_retains_classification_and_veto() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+
+        state.register(&source);
+        let previous = state.begin_seek();
+        state.finish_seek(previous, true);
+
+        assert_eq!(
+            state.post(Some(&source), "ambiguous".into()),
+            ("unresolved-veto", true),
+        );
+
+        let owner = state.current.clone().unwrap();
+
+        assert_eq!(
+            state.take_provenance_errors(),
+            vec![(
+                FD02_NOTIFY_UNRESOLVED,
+                owner.notification_id,
+                "ambiguous".into(),
+            )],
+        );
+
+        assert!(!owner.try_commit(|| true));
+    }
+
+    #[test]
+    fn registered_fatal_retains_authenticated_classification() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+        state.register(&source);
+
+        assert_eq!(
+            state.post(Some(&source), "applicable".into()),
+            ("registered", true),
+        );
+
+        let owner = state.current.clone().unwrap();
+
+        assert_eq!(
+            state.take_provenance_errors(),
+            vec![(
+                FD02_NOTIFY_FATAL,
+                owner.notification_id,
+                "applicable".into(),
+            )],
+        );
+    }
+
+    #[test]
+    fn confirmed_null_same_object_registration_is_current() {
+        let source = producer();
+        let state = Mutex::new(FatalBusState::new());
+
+        {
+            let mut state = state.lock().unwrap();
+            state.register(&source);
+            state.detach(&source);
+            state.retire();
+        }
+
+        FatalBusState::confirm_null_producers(&state);
+
+        let mut state = state.lock().unwrap();
+        assert!(state.producers[0].confirmed_null);
+
+        state.ensure_attempt();
+        state.register(&source);
+
+        assert_eq!(
+            state.post(Some(&source), "new failure".into()),
+            ("registered", true),
+        );
+
+        assert_eq!(
+            state.take_provenance_errors()[0].0,
+            FD02_NOTIFY_FATAL,
+        );
+    }
+
+    #[test]
+    fn non_null_retired_producer_has_no_reuse_authority() {
+        let source = producer();
+        let element =
+            source.clone().downcast::<gst::Element>().unwrap();
+
+        element.set_state(gst::State::Ready).unwrap();
+
+        let state = Mutex::new(FatalBusState::new());
+
+        {
+            let mut state = state.lock().unwrap();
+            state.register(&source);
+            state.detach(&source);
+            state.retire();
+        }
+
+        FatalBusState::confirm_null_producers(&state);
+
+        {
+            let mut state = state.lock().unwrap();
+            assert!(!state.producers[0].confirmed_null);
+
+            state.ensure_attempt();
+            state.register(&source);
+
+            assert_eq!(
+                state.post(Some(&source), "unproved reuse".into()),
+                ("unresolved-veto", true),
+            );
+
+            assert_eq!(
+                state.take_provenance_errors()[0].0,
+                FD02_NOTIFY_UNRESOLVED,
+            );
+        }
+
+        element.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn tentative_attached_error_has_no_recovery_authority() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+        state.register(&source);
+
+        let previous = state.begin_seek();
+
+        state.post(Some(&source), "tentative".into());
+        state.finish_seek(previous, true);
+
+        let owner = state.current.clone().unwrap();
+
+        assert_eq!(
+            state.take_provenance_errors(),
+            vec![(
+                FD02_NOTIFY_UNRESOLVED,
+                owner.notification_id,
+                "tentative".into(),
+            )],
+        );
+
+        assert!(!owner.try_commit(|| true));
+    }
+
+    #[test]
+    fn newly_registered_detached_seek_producer_cannot_veto_successor() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+
+        let previous = state.begin_seek();
+        state.register(&source);
+
+        assert_eq!(
+            state.post(Some(&source), "tentative failure".into()),
+            ("tentative-unresolved", true),
+        );
+
+        state.detach(&source);
+        state.finish_seek(previous, true);
+
+        assert_eq!(
+            state.post(Some(&source), "late detached failure".into()),
+            ("retired", false),
+        );
+
+        assert!(state.take_errors().is_empty());
+        assert!(state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn retired_tentative_producer_reattachment_is_not_authenticated() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+
+        let previous = state.begin_seek();
+        state.register(&source);
+        state.detach(&source);
+        state.finish_seek(previous, true);
+
+        assert_eq!(
+            state.post(Some(&source), "retired".into()),
+            ("retired", false),
+        );
+
+        state.register(&source);
+
+        assert_eq!(
+            state.post(Some(&source), "unproved reattachment".into()),
+            ("unresolved-veto", true),
+        );
+
+        let owner = state.current.clone().unwrap();
+
+        assert_eq!(
+            state.take_provenance_errors(),
+            vec![(
+                FD02_NOTIFY_UNRESOLVED,
+                owner.notification_id,
+                "unproved reattachment".into(),
+            )],
+        );
+
+        assert!(!owner.try_commit(|| true));
+    }
+
+    #[test]
+    fn newly_registered_attached_seek_error_retains_veto() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+
+        let previous = state.begin_seek();
+        state.register(&source);
+
+        state.post(Some(&source), "tentative failure".into());
+        state.finish_seek(previous, true);
+
+        assert_eq!(
+            state.take_provenance_errors()[0].0,
+            FD02_NOTIFY_UNRESOLVED,
+        );
+
+        assert!(!state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+
+    #[test]
+    fn im7_native_post_seek_worker_requires_origin() {
+        let mut state = FatalBusState::new();
+        let fence = MmapIntakeFence::new();
+
+        let previous = state.begin_seek();
+        let original = previous.as_ref().unwrap().clone();
+
+        fence.cut(MMAP_FENCE_FLUSHING, true);
+        let word = fence.pad_flush_stop().unwrap();
+
+        assert_eq!(word & MMAP_FENCE_MASK, MMAP_FENCE_FLUSH_STOP);
+        assert!(state.mmap_interval_owner(&fence, word).is_none());
+
+        state.finish_seek(previous, true);
+
+        let owner = state.mmap_interval_owner(&fence, word)
+            .expect("post-seek interval has no originating attempt");
+
+        assert!(Arc::ptr_eq(
+            &owner, state.current.as_ref().unwrap(),
+        ));
+        assert!(!Arc::ptr_eq(&owner, &original));
+
+        assert!(owner.veto_without_diagnostic());
+        assert!(!owner.try_commit(|| true));
+    }
+
+    #[test]
+    fn im7_native_rejected_seek_detached_producer_is_retired() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+
+        let previous = state.begin_seek();
+        let retained = previous.as_ref().unwrap().clone();
+
+        state.register(&source);
+        state.post(Some(&source), "tentative failure".into());
+        state.detach(&source);
+
+        state.finish_seek(previous, false);
+
+        assert!(Arc::ptr_eq(
+            &retained, state.current.as_ref().unwrap(),
+        ));
+
+        assert_eq!(
+            state.post(Some(&source), "late detached failure".into()),
+            ("retired", false),
+            "rejected seek reassigned a detached tentative producer",
+        );
+
+        assert!(state.take_errors().is_empty());
+        assert!(retained.try_commit(|| true));
+    }
+
+    #[test]
+    fn im7_native_accepted_seek_cannot_reassign_outgoing_interval() {
+        let mut state = FatalBusState::new();
+        let fence = MmapIntakeFence::new();
+        let outgoing_word = fence.word();
+
+        let original = state.mmap_interval_owner(
+            &fence, outgoing_word,
+        ).unwrap();
+
+        let previous = state.begin_seek();
+
+        assert!(state.mmap_interval_owner(
+            &fence, outgoing_word,
+        ).is_none());
+
+        fence.retire_seek_generation(outgoing_word);
+        state.finish_seek(previous, true);
+
+        assert!(original.is_retired());
+
+        assert!(state.mmap_interval_owner(
+            &fence, outgoing_word,
+        ).is_none());
+
+        fence.cut(MMAP_FENCE_FLUSHING, true);
+        let incoming_word = fence.pad_flush_stop().unwrap();
+
+        let incoming = state.mmap_interval_owner(
+            &fence, incoming_word,
+        ).unwrap();
+
+        assert!(Arc::ptr_eq(
+            &incoming, state.current.as_ref().unwrap(),
+        ));
+
+        assert!(!Arc::ptr_eq(&incoming, &original));
+    }
+
+    #[test]
+    fn im7_native_rejected_seek_preserves_worker_owner() {
+        let mut state = FatalBusState::new();
+        let fence = MmapIntakeFence::new();
+        let original = state.current.as_ref().unwrap().clone();
+
+        let previous = state.begin_seek();
+
+        fence.cut(MMAP_FENCE_FLUSHING, true);
+        let word = fence.pad_flush_stop().unwrap();
+
+        assert!(state.mmap_interval_owner(&fence, word).is_none());
+
+        state.finish_seek(previous, false);
+
+        let retained = state.mmap_interval_owner(
+            &fence, word,
+        ).unwrap();
+
+        assert!(Arc::ptr_eq(&retained, &original));
+
+        assert!(retained.veto_without_diagnostic());
+        assert!(!original.try_commit(|| true));
+    }
+
+    #[test]
+    fn im7_native_rejected_seek_reattachment_is_unresolved() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+
+        let previous = state.begin_seek();
+
+        state.register(&source);
+        state.detach(&source);
+
+        state.finish_seek(previous, false);
+
+        assert_eq!(
+            state.post(Some(&source), "retired failure".into()),
+            ("retired", false),
+        );
+
+        state.register(&source);
+
+        assert_eq!(
+            state.post(Some(&source), "unproved reattachment".into()),
+            ("unresolved-veto", true),
+        );
+
+        assert!(!state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    fn producer() -> gst::Object {
+        gst::init().unwrap();
+
+        gst::ElementFactory::make("fakesrc")
+            .build().unwrap().upcast()
+    }
+
+    #[test]
+    fn detached_producer_does_not_migrate_across_successful_seek() {
+        let outgoing = producer();
+        let live = producer();
+        let mut state = FatalBusState::new();
+
+        state.register(&outgoing);
+        state.register(&live);
+        state.detach(&outgoing);
+
+        let previous = state.begin_seek();
+        state.finish_seek(previous, true);
+
+        assert_eq!(
+            state.post(Some(&outgoing), "late detached failure".into()),
+            ("retired", false),
+        );
+
+        assert!(state.take_errors().is_empty());
+        assert!(state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn rejected_seek_restores_previous_attempt_and_membership() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+        state.register(&source);
+
+        let owner = state.current.clone().unwrap();
+
+        let previous = state.begin_seek();
+        state.finish_seek(previous, false);
+
+        assert!(Arc::ptr_eq(
+            state.current.as_ref().unwrap(), &owner,
+        ));
+
+        assert_eq!(
+            state.post(Some(&source), "current error".into()),
+            ("registered", true),
+        );
+
+        assert_eq!(state.take_errors(), vec!["current error"]);
+        assert!(!owner.try_commit(|| true));
+    }
+
+    #[test]
+    fn rejected_seek_preserves_old_and_during_seek_fatals() {
+        let detached = producer();
+        let live = producer();
+        let mut state = FatalBusState::new();
+
+        state.register(&detached);
+        state.register(&live);
+        state.detach(&detached);
+
+        assert_eq!(
+            state.post(Some(&live), "first".into()),
+            ("registered", true),
+        );
+
+        let previous = state.begin_seek();
+
+        assert_eq!(
+            state.post(Some(&detached), "second".into()),
+            ("previous-detached", true),
+        );
+
+        assert_eq!(
+            state.post(Some(&live), "third".into()),
+            ("tentative-unresolved", true),
+        );
+
+        state.finish_seek(previous, false);
+
+        assert_eq!(
+            state.take_errors(),
+            vec!["first", "second", "third"],
+        );
+
+        assert!(!state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn rejected_seek_preserves_queued_eos_identity() {
+        gst::init().unwrap();
+
+        let mut state = FatalBusState::new();
+        let owner = state.current.clone().unwrap();
+
+        let old_eos = gst::message::Eos::builder().build();
+        let during_eos = gst::message::Eos::builder().build();
+
+        let mut pending = VecDeque::new();
+
+        pending.push_back((old_eos.clone(), 9, owner.clone()));
+
+        let previous = state.begin_seek();
+        let attempted = state.current.clone().unwrap();
+
+        let requested = gst::Seqnum::next();
+        state.tentative_eos_seqnum = Some(requested);
+
+        let during_owner =
+            state.eos_owner(during_eos.seqnum()).unwrap();
+
+        assert!(Arc::ptr_eq(&during_owner, &owner));
+
+        pending.push_back((
+            during_eos.clone(), 9, during_owner,
+        ));
+
+        let rejected_eos =
+            gst::message::Eos::builder()
+                .seqnum(requested).build();
+
+        let rejected_owner =
+            state.eos_owner(requested).unwrap();
+
+        assert!(Arc::ptr_eq(&rejected_owner, &attempted));
+
+        pending.push_back((
+            rejected_eos, 9, rejected_owner,
+        ));
+
+        state.finish_seek(previous, false);
+
+        reconcile_fd02_seek_stamps(
+            &mut pending,
+            state.current.as_ref().unwrap(),
+            &attempted,
+            false,
+        );
+
+        assert_eq!(pending.len(), 2);
+
+        assert_eq!(pending[0].0.as_ptr(), old_eos.as_ptr());
+        assert_eq!(pending[1].0.as_ptr(), during_eos.as_ptr());
+
+        assert!(pending.iter().all(|(_, epoch, stamp)| {
+            *epoch == 9 && Arc::ptr_eq(stamp, &owner)
+        }));
+    }
+
+    #[test]
+    fn successful_seek_discards_previous_terminal_stamps() {
+        gst::init().unwrap();
+
+        let mut state = FatalBusState::new();
+        let owner = state.current.clone().unwrap();
+
+        let mut pending = VecDeque::new();
+
+        pending.push_back((
+            gst::message::Eos::builder().build(),
+            9,
+            owner,
+        ));
+
+        let previous = state.begin_seek();
+        let attempted = state.current.clone().unwrap();
+
+        let requested = gst::Seqnum::next();
+        state.tentative_eos_seqnum = Some(requested);
+
+        let stale_eos = gst::message::Eos::builder().build();
+        let stale_owner =
+            state.eos_owner(stale_eos.seqnum()).unwrap();
+
+        assert!(Arc::ptr_eq(
+            &stale_owner, previous.as_ref().unwrap(),
+        ));
+
+        pending.push_back((stale_eos, 9, stale_owner));
+
+        let new_eos =
+            gst::message::Eos::builder()
+                .seqnum(requested).build();
+
+        let new_owner =
+            state.eos_owner(new_eos.seqnum()).unwrap();
+
+        assert!(Arc::ptr_eq(&new_owner, &attempted));
+
+        pending.push_back((new_eos.clone(), 9, new_owner));
+
+        state.finish_seek(previous, true);
+
+        reconcile_fd02_seek_stamps(
+            &mut pending,
+            state.current.as_ref().unwrap(),
+            &attempted,
+            true,
+        );
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0.as_ptr(), new_eos.as_ptr());
+        assert!(Arc::ptr_eq(&pending[0].2, &attempted));
+
+        // Late EOS from a different sequence cannot authenticate
+        // the successfully installed seek segment.
+        assert!(state.eos_owner(gst::Seqnum::next()).is_none());
+
+        assert!(Arc::ptr_eq(
+            &state.eos_owner(requested).unwrap(), &attempted,
+        ));
+    }
+
+    #[test]
+    fn detached_during_seek_retires_tentative_error_copy() {
+        let outgoing = producer();
+        let live = producer();
+
+        let mut state = FatalBusState::new();
+
+        state.register(&outgoing);
+        state.register(&live);
+
+        let previous = state.begin_seek();
+
+        assert_eq!(
+            state.post(Some(&outgoing), "before detach".into()),
+            ("tentative-unresolved", true),
+        );
+
+        state.detach(&outgoing);
+
+        assert_eq!(
+            state.post(Some(&outgoing), "after detach".into()),
+            ("previous-detached", true),
+        );
+
+        state.finish_seek(previous, true);
+
+        assert_eq!(
+            state.post(Some(&outgoing), "late error".into()),
+            ("retired", false),
+        );
+
+        assert!(state.take_errors().is_empty());
+        assert!(state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn rejected_seek_retains_detached_during_seek_fatal() {
+        let outgoing = producer();
+        let mut state = FatalBusState::new();
+
+        state.register(&outgoing);
+
+        let previous = state.begin_seek();
+
+        assert_eq!(
+            state.post(Some(&outgoing), "before detach".into()),
+            ("tentative-unresolved", true),
+        );
+
+        state.detach(&outgoing);
+        state.finish_seek(previous, false);
+
+        assert_eq!(state.take_errors(), vec!["before detach"]);
+        assert!(!state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn attached_tentative_failure_retains_conservative_veto() {
+        let live = producer();
+        let mut state = FatalBusState::new();
+
+        state.register(&live);
+
+        let previous = state.begin_seek();
+
+        assert_eq!(
+            state.post(Some(&live), "unresolved failure".into()),
+            ("tentative-unresolved", true),
+        );
+
+        state.finish_seek(previous, true);
+
+        assert_eq!(state.take_errors(), vec!["unresolved failure"]);
+        assert!(!state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn inactive_errors_survive_repeated_retirement_and_rearm() {
+        let mut state = FatalBusState::new();
+
+        state.retire();
+
+        assert_eq!(
+            state.post(None, "inactive one".into()),
+            ("inactive-unresolved", false),
+        );
+
+        state.retire();
+
+        assert_eq!(
+            state.post(None, "inactive two".into()),
+            ("inactive-unresolved", false),
+        );
+
+        state.ensure_attempt();
+
+        assert_eq!(
+            state.take_errors(),
+            vec!["inactive one", "inactive two"],
+        );
+
+        assert!(state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn diagnostic_capacity_does_not_clear_terminal_veto() {
+        let mut state = FatalBusState::new();
+        let owner = state.current.clone().unwrap();
+
+        for number in 0..(FD02_FATAL_DIAGNOSTIC_LIMIT + 8) {
+            assert!(owner.publish_fatal(format!("error {number}")));
+        }
+
+        let observed = state.take_errors();
+
+        assert_eq!(observed.len(), FD02_FATAL_DIAGNOSTIC_LIMIT);
+        assert_eq!(observed[0], "error 0");
+        assert!(!owner.try_commit(|| true));
+
+        state.retire();
+
+        for number in 0..(FD02_FATAL_DIAGNOSTIC_LIMIT + 8) {
+            state.post(None, format!("inactive {number}"));
+        }
+
+        state.ensure_attempt();
+
+        assert_eq!(
+            state.take_errors().len(),
+            FD02_FATAL_DIAGNOSTIC_LIMIT,
+        );
+    }
+
+    #[test]
+    fn fresh_play_distinguishes_initialization_from_terminal_retry() {
+        let mut state = FatalBusState::new();
+
+        assert!(!state.needs_fresh_play());
+
+        let initialization = state.current.clone().unwrap();
+
+        assert!(initialization.publish_fatal("initialization error".into()));
+
+        // First Play must not erase an initialization failure.
+        assert!(!state.needs_fresh_play());
+        assert!(!initialization.try_commit(|| true));
+
+        state.play_failed = true;
+
+        assert!(state.needs_fresh_play());
+
+        assert_eq!(
+            state.take_errors(), vec!["initialization error"],
+        );
+
+        state.retire();
+        state.ensure_attempt();
+
+        let clean = state.current.clone().unwrap();
+
+        assert!(!Arc::ptr_eq(&clean, &initialization));
+        assert!(!state.needs_fresh_play());
+        assert!(clean.try_commit(|| true));
+        assert!(state.needs_fresh_play());
+    }
+
+    #[test]
+    fn registered_publication_veto_survives_observation() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+        state.register(&source);
+
+        assert_eq!(
+            state.post(Some(&source), "HTTP failure".into()),
+            ("registered", true),
+        );
+
+        assert_eq!(state.take_errors(), vec!["HTTP failure"]);
+
+        assert!(!state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn detached_retired_publisher_cannot_veto_successor() {
+        let outgoing = producer();
+        let successor = producer();
+
+        let mut state = FatalBusState::new();
+        state.register(&outgoing);
+        state.detach(&outgoing);
+        state.retire();
+        state.ensure_attempt();
+        state.register(&successor);
+
+        assert_eq!(
+            state.post(Some(&outgoing), "late outgoing error".into()),
+            ("retired", false),
+        );
+
+        assert!(state.take_errors().is_empty());
+
+        assert!(state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn reused_producer_after_seek_is_explicitly_unresolved() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+
+        state.register(&source);
+
+        assert_eq!(
+            state.post(Some(&source), "old error".into()),
+            ("registered", true),
+        );
+
+        let previous = state.begin_seek();
+        state.finish_seek(previous, true);
+
+        assert!(state.take_errors().is_empty());
+
+        assert_eq!(
+            state.post(Some(&source), "ambiguous error".into()),
+            ("unresolved-veto", true),
+        );
+
+        assert_eq!(state.take_errors(), vec!["ambiguous error"]);
+
+        assert!(!state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn failed_seek_preserves_preexisting_fatal_veto() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+        state.register(&source);
+
+        assert_eq!(
+            state.post(Some(&source), "previous failure".into()),
+            ("registered", true),
+        );
+
+        let previous = state.begin_seek();
+        state.finish_seek(previous, false);
+
+        assert_eq!(state.take_errors(), vec!["previous failure"]);
+        assert!(!state.current.as_ref().unwrap().try_commit(|| true));
+    }
+
+    #[test]
+    fn reused_object_after_rebind_is_not_falsely_authenticated() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+
+        state.register(&source);
+        state.detach(&source);
+        state.retire();
+        state.ensure_attempt();
+        state.register(&source);
+
+        assert_eq!(
+            state.post(Some(&source), "shared publisher error".into()),
+            ("unresolved-veto", true),
+        );
+
+        assert_eq!(
+            state.take_errors(),
+            vec!["shared publisher error"],
+        );
+    }
+
+    #[test]
+    fn actual_bus_publication_precedes_dequeue_and_vetoes_receipt() {
+        let source = producer();
+        let state = Arc::new(Mutex::new(FatalBusState::new()));
+
+        state.lock().unwrap().register(&source);
+
+        let bus = gst::Bus::new();
+        let publication = state.clone();
+
+        bus.set_sync_handler(move |_bus, msg| {
+            if publish_fatal_bus_message(&publication, msg) {
+                gst::BusSyncReply::Drop
+            } else {
+                gst::BusSyncReply::Pass
+            }
+        });
+
+        let message = gst::message::Error::builder(
+            gst::ResourceError::Read,
+            "FD02 injected bus failure",
+        ).src(&source).build();
+
+        let _ = bus.post(message);
+
+        let attempt = state.lock().unwrap().current.clone().unwrap();
+        let mut delivery = CompletionDelivery::default();
+
+        // Deliberately do not observe the pending error first.
+        assert!(!attempt.try_commit(|| {
+            delivery.publish(9, None);
+            true
+        }));
+
+        assert!(delivery.receipt.is_none());
+
+        assert!(bus.timed_pop(
+            gst::ClockTime::from_mseconds(0)
+        ).is_none());
+
+        let observed = state.lock().unwrap().take_errors();
+
+        assert_eq!(observed.len(), 1);
+        assert!(observed[0].contains("FD02 injected bus failure"));
+    }
+
+    #[test]
+    fn committed_receipt_survives_late_publication() {
+        let source = producer();
+        let mut state = FatalBusState::new();
+
+        state.register(&source);
+
+        let attempt = state.current.clone().unwrap();
+        let mut delivery = CompletionDelivery::default();
+
+        assert!(attempt.try_commit(|| {
+            delivery.publish(9, None);
+            true
+        }));
+
+        let id = delivery.receipt.as_ref().unwrap().id;
+
+        assert_eq!(
+            state.post(Some(&source), "late error".into()),
+            ("registered", false),
+        );
+
+        assert!(state.take_errors().is_empty());
+        assert!(delivery.receipt.as_mut().unwrap().claim(
+            id, 9, None, 0,
+        ));
+    }
+}
+
+struct MmapIntakeFence {
+    word: AtomicU64,
+    retired_seek_generation: AtomicU64,
+    pad_segment: AtomicU64,
+    pad_eos: Mutex<Option<(u64, gst::Seqnum)>>,
+    // Accessed under pad_eos. Zero permanently disables application claims.
+    pad_eos_revision: AtomicU64,
+    published_word: AtomicU64,
+    writer_result: Mutex<Option<MmapWriterResult>>,
+}
+
+impl MmapIntakeFence {
+    fn new() -> Self {
+        Self {
+            word: AtomicU64::new(4 | MMAP_FENCE_OPEN),
+            retired_seek_generation: AtomicU64::new(0),
+            pad_segment: AtomicU64::new(0),
+            pad_eos: Mutex::new(None),
+            pad_eos_revision: AtomicU64::new(1),
+            published_word: AtomicU64::new(0),
+            writer_result: Mutex::new(None),
+        }
+    }
+
+    fn word(&self) -> u64 {
+        self.word.load(Ordering::Acquire)
+    }
+
+    fn retire_seek_generation(&self, word: u64) {
+        self.retired_seek_generation.store(
+            word & !MMAP_FENCE_MASK,
+            Ordering::Release,
+        );
+    }
+
+    fn receipt(&self, word: u64) -> Option<gst::Seqnum> {
+        if word == 0 || self.word() != word || self.pad_segment.load(Ordering::Acquire) != word {
+            return None;
+        }
+        (*self.pad_eos.lock().ok()?).filter(|(owner, _)| *owner == word).map(|(_, seq)| seq)
+    }
+
+    fn completion_stamp(&self, word: u64) -> Option<(gst::Seqnum, u64)> {
+        let marker = self.pad_eos.lock().ok()?;
+        let revision = self.pad_eos_revision.load(Ordering::Relaxed);
+        if word == 0 || revision == 0 || self.pad_segment.load(Ordering::Acquire) != word
+            || self.word() != word
+        {
+            return None;
+        }
+        (*marker).filter(|(owner, _)| *owner == word).map(|(_, seq)| (seq, revision))
+    }
+
+    fn advance_pad_eos_revision(&self) {
+        let revision = self.pad_eos_revision.load(Ordering::Relaxed);
+        if revision != 0 {
+            self.pad_eos_revision.store(revision.checked_add(1).unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+
+    fn record_pad_segment(&self, word: u64) {
+        // Preserve the PCM segment stamp even if application ownership fails closed.
+        let marker = self.pad_eos.lock();
+        self.pad_segment.store(word, Ordering::Release);
+        if let Ok(mut marker) = marker {
+            *marker = None;
+            self.advance_pad_eos_revision();
+        }
+    }
+
+    fn record_pad_eos(&self, word: u64, seq: gst::Seqnum) {
+        if let Ok(mut marker) = self.pad_eos.lock() {
+            let next = Some((word, seq));
+            if *marker != next {
+                *marker = next;
+                self.advance_pad_eos_revision();
+            }
+        }
+    }
+
+    fn take_result(&self, media: u64, word: u64, play: u64) -> Option<MmapWriterResult> {
+        let mut result = self.writer_result.lock().ok()?;
+        result.take().filter(|item| item.media == media && item.play == play && item.word == word
+            && self.receipt(item.word).is_some())
+    }
+
+    fn claim_success(&self, word: u64, eos: gst::Seqnum, revision: u64) -> bool {
+        // Preserve the existing fence CAS and additionally recheck the
+        // exact endpoint marker while the fatal decision is serialized.
+        let Ok(marker) = self.pad_eos.lock() else { return false; };
+
+        if revision == 0
+            || *marker != Some((word, eos))
+            || self.pad_eos_revision.load(Ordering::Relaxed) != revision
+            || self.pad_segment.load(Ordering::Acquire) != word
+            || self.published_word.load(Ordering::Acquire) == word
+            || self.word.compare_exchange(word, word, Ordering::AcqRel, Ordering::Acquire).is_err()
+        {
+            return false;
+        }
+
+        self.published_word.store(word, Ordering::Release);
+        true
+    }
+
+    fn cut(&self, phase: u64, from_live: bool) {
+        let _ = self.word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+            if word == 0 || from_live && word & MMAP_FENCE_MASK == MMAP_FENCE_CLOSED {
+                return None;
+            }
+            Some((word & !MMAP_FENCE_MASK).checked_add(4).map_or(0, |base| base | phase))
+        });
+    }
+
+    fn pad_flush_stop(&self) -> Option<u64> {
+        let old = self.word();
+        match old & MMAP_FENCE_MASK {
+            MMAP_FENCE_FLUSHING => {
+                let next = (old & !MMAP_FENCE_MASK) | MMAP_FENCE_FLUSH_STOP;
+                self.word.compare_exchange(old, next, Ordering::AcqRel, Ordering::Acquire)
+                    .ok().map(|_| next)
+            }
+            MMAP_FENCE_CLOSED => None,
+            _ => {
+                // Even an unmatched stop can clear the native queue.
+                self.cut(MMAP_FENCE_FLUSHING, true);
+                None
+            }
+        }
+    }
+
+}
+
+#[derive(Default)]
+struct MmapIntakeOrder {
+    stop: Option<u64>,
+    armed: Option<u64>,
+}
+
+impl MmapIntakeOrder {
+    fn event(&mut self, current: u64, stamp: u64, is_stop: bool) {
+        if stamp != current {
+            return;
+        }
+        match (current & MMAP_FENCE_MASK, is_stop) {
+            (MMAP_FENCE_FLUSH_STOP, true) => self.stop = Some(current),
+            (MMAP_FENCE_OPEN, false) => self.armed = Some(current),
+            (MMAP_FENCE_FLUSH_STOP, false) if self.stop == Some(current) => {
+                self.armed = Some(current);
+            }
+            _ => {}
+        }
+    }
+
+    fn allows(&self, entered: u64, current: u64) -> bool {
+        entered == current && self.armed == Some(current)
+    }
+}
+
+enum MmapPulled {
+    Empty,
+    Event,
+    Stale(gst::Sample),
+    Sample(gst::Sample),
+}
+
+struct MmapOrderedIntake {
+    signal: glib::subclass::SignalId,
+    boxed: glib::Type,
+    fence: Arc<MmapIntakeFence>,
+    order: MmapIntakeOrder,
+}
+
+impl MmapOrderedIntake {
+    fn new(sink: &gst::Element) -> Result<Self, String> {
+        let signal = glib::subclass::SignalId::lookup("try-pull-object", sink.type_())
+            .ok_or("mmap appsink has no try-pull-object action")?;
+        let boxed = glib::Type::from_name("GstMiniObject")
+            .ok_or("mmap appsink has no GstMiniObject type")?;
+        let query = signal.query();
+        if query.return_type().type_() != boxed || query.n_params() != 1
+            || query.param_types()[0].type_() != glib::Type::U64
+        {
+            return Err("mmap appsink unexpected try-pull-object signature".into());
+        }
+
+        let fence = Arc::new(MmapIntakeFence::new());
+        let observe = fence.clone();
+        sink.static_pad("sink").ok_or("mmap appsink missing sink pad")?
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::EVENT_FLUSH,
+                move |_, info| {
+                    if let Some(event) = info.event_mut() {
+                        let stamp = match event.type_() {
+                            gst::EventType::FlushStart => {
+                                observe.cut(MMAP_FENCE_FLUSHING, true);
+                                None
+                            }
+                            gst::EventType::FlushStop => observe.pad_flush_stop(),
+                            gst::EventType::Segment => {
+                                let word = observe.word();
+                                if matches!(word & MMAP_FENCE_MASK,
+                                    MMAP_FENCE_OPEN | MMAP_FENCE_FLUSH_STOP)
+                                {
+                                    if matches!(event.view(), gst::EventView::Segment(segment)
+                                        if segment.segment().format() == gst::Format::Time)
+                                    {
+                                        observe.record_pad_segment(word);
+                                    }
+                                    Some(word)
+                                } else {
+                                    None
+                                }
+                            }
+                            gst::EventType::Eos => {
+                                let word = observe.word();
+                                if word != 0 && observe.pad_segment.load(Ordering::Acquire) == word {
+                                    observe.record_pad_eos(word, event.seqnum());
+                                }
+                                None
+                            }
+                            _ => None,
+                        };
+                        if let Some(word) = stamp {
+                            *event = mmap_stamp_event(event, word);
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                })
+            .ok_or("mmap appsink intake probe registration failed")?;
+        Ok(Self { signal, boxed, fence, order: MmapIntakeOrder::default() })
+    }
+
+    fn pull(&mut self, sink: &gst::Element, entered: u64) -> Result<MmapPulled, &'static str> {
+        use glib::translate::ToGlibPtr;
+        let value = sink.emit_with_values(self.signal, &[100_000_000u64.to_value()])
+            .filter(|value| value.type_() == self.boxed)
+            .ok_or("invalid try-pull-object return value")?;
+        let raw = unsafe { glib::gobject_ffi::g_value_dup_boxed(value.to_glib_none().0) };
+        if raw.is_null() {
+            return Ok(MmapPulled::Empty);
+        }
+        // GstMiniObject boxed copy returns one owned ref to the same object.
+        let object = unsafe { gst::MiniObject::from_glib_full(raw.cast()) };
+        self.order.classify(object, entered, self.fence.word())
+    }
+}
+
+impl MmapIntakeOrder {
+    fn classify(&mut self, object: gst::MiniObject, entered: u64, current: u64)
+        -> Result<MmapPulled, &'static str>
+    {
+        match object.downcast::<gst::Event>() {
+            Ok(event) => {
+                let kind = event.type_();
+                if matches!(kind, gst::EventType::FlushStop | gst::EventType::Segment) {
+                    let Some(stamp) = mmap_read_event_stamp(&event) else {
+                        if entered != current || !matches!(current & MMAP_FENCE_MASK,
+                            MMAP_FENCE_OPEN | MMAP_FENCE_FLUSH_STOP)
+                        {
+                            return Ok(MmapPulled::Event);
+                        }
+                        return Err("unstamped mmap boundary");
+                    };
+                    if stamp == current {
+                        if let gst::EventView::Segment(segment) = event.view() {
+                            if segment.segment().format() != gst::Format::Time {
+                                return Err("non-TIME mmap segment");
+                            }
+                        }
+                    }
+                    self.event(current, stamp, kind == gst::EventType::FlushStop);
+                }
+                Ok(MmapPulled::Event)
+            }
+            Err(object) => {
+                let sample = object.downcast::<gst::Sample>()
+                    .map_err(|_| "unexpected mmap intake object type")?;
+                if self.allows(entered, current) {
+                    Ok(MmapPulled::Sample(sample))
+                } else {
+                    Ok(MmapPulled::Stale(sample))
+                }
+            }
+        }
+    }
+}
+
+fn mmap_stamp_quark() -> glib::Quark {
+    glib::Quark::from_str("srova-mmap-appsink-intake-fence")
+}
+
+fn mmap_stamp_event(event: &gst::Event, word: u64) -> gst::Event {
+    use glib::translate::IntoGlib;
+    unsafe extern "C" fn free_stamp(raw: *mut c_void) {
+        unsafe { drop(Box::from_raw(raw.cast::<u64>())) };
+    }
+    // One private stamp per native queued event, released by that event.
+    // Copy before stamping so another delivery cannot overwrite this stamp.
+    let copy = event.copy();
+    let data = Box::into_raw(Box::new(word)).cast();
+    unsafe {
+        gst::ffi::gst_mini_object_set_qdata(
+            copy.as_mut_ptr().cast(), mmap_stamp_quark().into_glib(), data, Some(free_stamp),
+        );
+    }
+    copy
+}
+
+fn mmap_read_event_stamp(event: &gst::Event) -> Option<u64> {
+    use glib::translate::IntoGlib;
+    let raw = unsafe {
+        gst::ffi::gst_mini_object_get_qdata(event.as_mut_ptr().cast(), mmap_stamp_quark().into_glib())
+    };
+    // The event is still referenced. This private key is never overwritten.
+    unsafe { raw.cast::<u64>().as_ref().copied() }
+}
+
+struct MmapHeldSample {
+    sample: gst::Sample,
+    rate: u32,
+    bytes: usize,
+    cursor: usize,
+}
+
+impl MmapHeldSample {
+    fn new(sample: gst::Sample, format: MmapAudioFormat) -> Result<Self, i32> {
+        let caps = sample.caps().filter(|caps| caps.is_fixed()).ok_or(-libc::EINVAL)?;
+        let caps = caps.structure(0).ok_or(-libc::EINVAL)?;
+        let rate = caps.get::<i32>("rate").ok().filter(|rate| *rate > 0).ok_or(-libc::EINVAL)?;
+        if caps.name() != "audio/x-raw" || caps.get::<i32>("channels").ok() != Some(2)
+            || caps.get::<&str>("layout").ok() != Some("interleaved")
+            || caps.get::<&str>("format").ok() != Some(format.gst_format)
+        {
+            return Err(-libc::EINVAL);
+        }
+        let bytes = sample.buffer().ok_or(-libc::EINVAL)?.size();
+        if format.frame_bytes == 0 || bytes % format.frame_bytes != 0 {
+            return Err(-libc::EINVAL);
+        }
+        Ok(Self { sample, rate: rate as u32, bytes, cursor: 0 })
+    }
+
+    fn stage(&mut self, window: &mut AudioByteWindow, width: usize) -> Result<bool, i32> {
+        let buffer = self.sample.buffer().ok_or(-libc::EINVAL)?;
+        let mapped = buffer.map_readable().map_err(|_| -libc::EIO)?;
+        if mapped.size() != self.bytes {
+            return Err(-libc::EPROTO);
+        }
+        self.cursor = stage_mmap_cursor(window, width, mapped.as_slice(), self.cursor)?;
+        Ok(self.cursor == self.bytes)
+    }
+}
+
+fn mmap_count_frames(bytes: usize, width: usize) -> Result<u64, i32> {
+    let frames = rem2n10k_tail_frame_count(bytes, width).ok_or(-libc::EPROTO)?;
+    u64::try_from(frames).map_err(|_| -libc::EPROTO)
+}
+
+fn mmap_attributable_bytes(sample: &gst::Sample, format: MmapAudioFormat) -> Option<usize> {
+    let caps = sample.caps()?.structure(0)?;
+    if format.frame_bytes == 0 || caps.name() != "audio/x-raw"
+        || caps.get::<i32>("channels").ok() != Some(2)
+        || caps.get::<&str>("layout").ok() != Some("interleaved")
+        || caps.get::<&str>("format").ok() != Some(format.gst_format)
+    {
+        return None;
+    }
+    Some(sample.buffer()?.size())
+}
+
+#[derive(Debug, Default)]
+struct MmapMusicProgress {
+    received: u64,
+    submitted: u64,
+    rejected: u64,
+    exposed: bool,
+    uncertain: bool,
+}
+
+impl MmapMusicProgress {
+    fn pending(window: &AudioByteWindow, held: Option<&MmapHeldSample>, width: usize)
+        -> Result<u64, i32>
+    {
+        let window = mmap_count_frames(window.len(), width)?;
+        let held = match held {
+            Some(sample) => {
+                if mmap_count_frames(sample.cursor, width).is_err() {
+                    return Err(-libc::EPROTO);
+                }
+                mmap_count_frames(sample.bytes.checked_sub(sample.cursor).ok_or(-libc::EPROTO)?, width)?
+            }
+            None => 0,
+        };
+        window.checked_add(held).ok_or(-libc::EPROTO)
+    }
+
+    fn check(&self, window: &AudioByteWindow, held: Option<&MmapHeldSample>, width: usize)
+        -> Result<(), i32>
+    {
+        let pending = Self::pending(window, held, width)?;
+        if self.submitted.checked_add(self.rejected).and_then(|n| n.checked_add(pending))
+            != Some(self.received)
+        {
+            return Err(-libc::EPROTO);
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, incoming: MmapHeldSample, window: &AudioByteWindow,
+        held: &mut Option<MmapHeldSample>, width: usize,
+    ) -> Result<(), i32> {
+        self.check(window, held.as_ref(), width)?;
+        if held.is_some() || incoming.cursor != 0 {
+            return Err(-libc::EPROTO);
+        }
+        self.received = self.received.checked_add(mmap_count_frames(incoming.bytes, width)?)
+            .ok_or(-libc::EPROTO)?;
+        *held = Some(incoming);
+        self.check(window, held.as_ref(), width)
+    }
+
+    fn reject_arrival(&mut self, frames: u64, window: &AudioByteWindow,
+        held: Option<&MmapHeldSample>, width: usize,
+    ) -> Result<(), i32> {
+        self.check(window, held, width)?;
+        let received = self.received.checked_add(frames).ok_or(-libc::EPROTO)?;
+        let rejected = self.rejected.checked_add(frames).ok_or(-libc::EPROTO)?;
+        self.received = received;
+        self.rejected = rejected;
+        self.check(window, held, width)
+    }
+
+    fn reject_pending(&mut self, window: &mut AudioByteWindow, held: &mut Option<MmapHeldSample>,
+        width: usize,
+    ) -> Result<(), i32> {
+        self.check(window, held.as_ref(), width)?;
+        let pending = Self::pending(window, held.as_ref(), width)?;
+        self.rejected = self.rejected.checked_add(pending).ok_or(-libc::EPROTO)?;
+        window.clear();
+        *held = None;
+        self.check(window, None, width)
+    }
+
+    fn account(&mut self, report: MmapWriteReport, window: &mut AudioByteWindow,
+        held: Option<&MmapHeldSample>, width: usize,
+    ) -> Result<(), i32> {
+        self.check(window, held, width)?;
+        let accepted = report.progress.accepted;
+        let bytes = mmap_byte_len(accepted, width).ok_or(-libc::EPROTO)?;
+        let count = mmap_count_frames(bytes, width)?;
+        let submitted = self.submitted.checked_add(count).ok_or(-libc::EPROTO)?;
+        if window.peek_prefix(bytes).is_none() || submitted > self.received
+            || report.progress.invalidated_through.is_some_and(|through| through > accepted)
+        {
+            return Err(-libc::EPROTO);
+        }
+        window.consume(bytes);
+        self.submitted = submitted;
+        if let Some(through) = report.progress.invalidated_through {
+            self.uncertain |= self.exposed || through > 0;
+            self.exposed = accepted > through;
+        } else {
+            self.exposed |= accepted > 0;
+        }
+        self.uncertain |= report.status == Err(-libc::EPROTO);
+        self.check(window, held, width)?;
+        report.status
+    }
+
+    fn retire(&mut self) {
+        self.uncertain |= self.exposed;
+        self.exposed = false;
+    }
+
+    fn finish_retirement(&mut self, result: Result<(), i32>) {
+        if result.is_ok() {
+            self.exposed = false;
+        } else {
+            self.retire();
+        }
+    }
+}
+
+
+// FD04: one deferred diagnostic record for the first existing
+// uncertainty transition. The trace does not authorize completion.
+#[derive(Clone, Copy, Debug, Default)]
+struct Fd04Drain {
+    pcm_type: Option<i32>,
+    before: Option<i32>,
+    state: Option<i32>,
+    mode_rc: Option<i32>,
+    drain_rc: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Fd04Site {
+    media: u64,
+    attempt: Option<u64>,
+    word: u64,
+    play: Option<u64>,
+    handle: Option<u64>,
+    rate: Option<u32>,
+}
+
+impl Fd04Site {
+    fn with_handle(mut self, ctx: Option<&AlsaMmapCtx>, ordinal: u64) -> Self {
+        self.handle = ctx.map(|_| ordinal);
+        self.rate = ctx.map(|output| output.rate);
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Fd04Detail {
+    reason: &'static str,
+    stamp: Option<Fd04RecoveryStamp>,
+    report_through: Option<usize>,
+    accepted: Option<usize>,
+    report_rc: Option<i32>,
+    outcome_rc: Option<i32>,
+    drain: Fd04Drain,
+}
+
+impl Fd04Detail {
+    fn write(report: &MmapWriteReport, exposed_before: bool) -> Self {
+        let stamp = report.progress.fd04_origin(exposed_before).or(report.progress.fd04_failure);
+        let invalidated = report.progress.invalidated_through
+            .is_some_and(|through| exposed_before || through > 0);
+        Self {
+            reason: if invalidated {
+                "recovery_invalidation"
+            } else {
+                "report_protocol"
+            },
+            stamp,
+            report_through: report.progress.invalidated_through,
+            accepted: Some(report.progress.accepted),
+            report_rc: Some(report.status.err().unwrap_or(0)),
+            ..Self::default()
+        }
+    }
+
+    fn write_failure(detail: Option<Self>, reason: &'static str, rc: i32) -> Self {
+        Self { reason, outcome_rc: Some(rc), ..detail.unwrap_or_default() }
+    }
+
+    fn reason(reason: &'static str, outcome_rc: Option<i32>) -> Self {
+        Self { reason, outcome_rc, ..Self::default() }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fd04Record {
+    site: Fd04Site,
+    phase: &'static str,
+    detail: Fd04Detail,
+    received: u64,
+    submitted: u64,
+    rejected: u64,
+    pending: Option<u64>,
+    exposed_before: bool,
+}
+
+const FD04_QUEUE_CAPACITY: usize = 8;
+
+struct Fd04Delivery {
+    pending: Mutex<VecDeque<Fd04Record>>,
+    ready: Condvar,
+}
+
+impl Fd04Delivery {
+    fn global() -> Option<&'static Self> {
+        static DELIVERY: OnceLock<Option<Arc<Fd04Delivery>>> = OnceLock::new();
+        DELIVERY.get_or_init(|| Self::start(Fd04Record::write_journal).ok()).as_deref()
+    }
+
+    fn start(mut sink: impl FnMut(Fd04Record) -> io::Result<()> + Send + 'static)
+        -> io::Result<Arc<Self>>
+    {
+        let delivery = Arc::new(Self {
+            pending: Mutex::new(VecDeque::with_capacity(FD04_QUEUE_CAPACITY)),
+            ready: Condvar::new(),
+        });
+        let consumer = Arc::clone(&delivery);
+        // Process-wide and detached. Neither writer nor sink shutdown joins it.
+        thread::Builder::new().name("srova-fd04".into()).spawn(move || loop {
+            let record = {
+                let Ok(pending) = consumer.pending.lock() else { return; };
+                let Ok(mut pending) = consumer.ready.wait_while(pending, |queue| queue.is_empty())
+                    else { return; };
+                pending.pop_front()
+            };
+            if let Some(record) = record {
+                let _ = sink(record);
+            }
+        })?;
+        Ok(delivery)
+    }
+
+    fn submit(&self, record: Fd04Record) {
+        // Best effort: drop on contention, poison or saturation. Formatting
+        // and output run with this lock released, on the consumer alone.
+        if let Ok(mut pending) = self.pending.try_lock() {
+            if pending.len() < FD04_QUEUE_CAPACITY {
+                pending.push_back(record);
+                self.ready.notify_one();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Fd04Trace<'a> {
+    first: Option<Fd04Record>,
+    delivery: Option<&'a Fd04Delivery>,
+}
+
+// Display an absent scalar without allocation.
+struct Fd04Value<T>(Option<T>);
+
+impl<T: std::fmt::Display> std::fmt::Display for Fd04Value<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(value) => std::fmt::Display::fmt(value, f),
+            None => f.write_str("na"),
+        }
+    }
+}
+
+impl<'a> Fd04Trace<'a> {
+    fn new(delivery: Option<&'a Fd04Delivery>) -> Self {
+        Self { first: None, delivery }
+    }
+
+    fn before(music: &MmapMusicProgress) -> (bool, bool) {
+        (music.uncertain, music.exposed)
+    }
+
+    fn capture(&mut self, before: (bool, bool), music: &MmapMusicProgress,
+        window: &AudioByteWindow, held: Option<&MmapHeldSample>, width: usize,
+        site: Fd04Site, phase: &'static str, detail: Fd04Detail,
+    ) {
+        if before.0 || !music.uncertain || self.first.is_some() {
+            return;
+        }
+        let pending = music.check(window, held, width).ok()
+            .and_then(|()| MmapMusicProgress::pending(window, held, width).ok());
+        self.first = Some(Fd04Record {
+            site, phase, detail,
+            received: music.received,
+            submitted: music.submitted,
+            rejected: music.rejected,
+            pending,
+            exposed_before: before.1,
+        });
+    }
+
+    fn account_write(&mut self, report: MmapWriteReport, music: &mut MmapMusicProgress,
+        window: &mut AudioByteWindow, held: Option<&MmapHeldSample>, width: usize,
+        site: Fd04Site, phase: &'static str,
+    ) -> Result<(), (i32, Option<Fd04Detail>)> {
+        let before = Self::before(music);
+        let detail = (!before.0 &&
+            (report.progress.invalidated_through.is_some() || report.status.is_err()))
+            .then(|| Fd04Detail::write(&report, before.1));
+        let status = music.account(report, window, held, width);
+        if let Some(mut detail) = detail {
+            detail.outcome_rc = Some(status.err().unwrap_or(0));
+            self.capture(before, music, window, held, width, site, phase, detail);
+        }
+        status.map_err(|rc| (rc, detail))
+    }
+
+    fn retire(&mut self, ctx: &mut Option<AlsaMmapCtx>, music: &mut MmapMusicProgress,
+        paused: bool, cancelled: &impl Fn() -> bool,
+        window: &AudioByteWindow, held: Option<&MmapHeldSample>, width: usize,
+        site: Fd04Site, phase: &'static str,
+    ) -> Result<(), i32> {
+        let before = Self::before(music);
+        let mut drain = Fd04Drain::default();
+        let outcome = retire_mmap_output_observed(ctx, music, paused, cancelled, &mut drain);
+        self.capture(before, music, window, held, width, site, phase, Fd04Detail {
+            reason: "retirement_incomplete",
+            outcome_rc: Some(outcome.err().unwrap_or(0)),
+            drain,
+            ..Fd04Detail::default()
+        });
+        outcome
+    }
+
+    // Only called at existing completion, source-cut or final-writer
+    // diagnostic boundaries, never in the PCM write/recovery loop.
+    fn emit(&mut self) {
+        if let (Some(record), Some(delivery)) = (self.first.take(), self.delivery) {
+            delivery.submit(record);
+        }
+    }
+
+    fn release_context<T>(&mut self, ctx: &mut Option<T>) {
+        drop(ctx.take());
+        self.emit();
+    }
+}
+
+impl Fd04Record {
+    fn write_journal(self) -> io::Result<()> {
+        // The deployed stderr is journal-backed. A private native journal
+        // datagram keeps FD04 off both the shared stderr lock and its stream.
+        let socket = UnixDatagram::unbound()?;
+        socket.set_nonblocking(true)?;
+        socket.send_to(self.journal_entry().as_bytes(), "/run/systemd/journal/socket")?;
+        Ok(())
+    }
+
+    fn journal_entry(self) -> String {
+        let record = self;
+        let site = record.site;
+        let detail = record.detail;
+        let stamp = detail.stamp;
+        let recovery = stamp.and_then(|s| s.recovery);
+        let drain = detail.drain;
+        format!(
+            concat!(
+                "SYSLOG_IDENTIFIER=srova-fd04\nPRIORITY=6\n",
+                "MESSAGE=[fd04] uncertainty-first media={} attempt={} word={} play={} ",
+                "handle={} rate={} phase={} reason={} op={} op_rc={} ",
+                "recovery_called={} recovery_rc={} resume_raw={} ",
+                "prepare_called={} prepare_rc={} report_rc={} outcome_rc={} ",
+                "pcm_type={} before={} state={} mode_rc={} drain_rc={} ",
+                "received={} submitted={} rejected={} pending={} ",
+                "exposed_before={} accepted={} origin_through={} report_through={}\n"
+            ),
+            site.media, Fd04Value(site.attempt), site.word, Fd04Value(site.play),
+            Fd04Value(site.handle), Fd04Value(site.rate), record.phase, detail.reason,
+            stamp.map_or("na", |s| s.op), Fd04Value(stamp.map(|s| s.op_rc)),
+            Fd04Value(stamp.map(|_| recovery.is_some_and(|r| r.called))),
+            Fd04Value(recovery.map(|r| r.rc)),
+            Fd04Value(recovery.and_then(|r| r.resume_raw)),
+            Fd04Value(stamp.map(|s| s.prepare_rc.is_some())),
+            Fd04Value(stamp.and_then(|s| s.prepare_rc)),
+            Fd04Value(detail.report_rc), Fd04Value(detail.outcome_rc),
+            Fd04Value(drain.pcm_type), Fd04Value(drain.before),
+            Fd04Value(drain.state), Fd04Value(drain.mode_rc), Fd04Value(drain.drain_rc),
+            record.received, record.submitted, record.rejected, Fd04Value(record.pending),
+            record.exposed_before, Fd04Value(detail.accepted),
+            Fd04Value(stamp.map(|s| s.through)), Fd04Value(detail.report_through),
+        )
+    }
+}
+
+fn stage_mmap_cursor(
+    window: &mut AudioByteWindow, width: usize, bytes: &[u8], cursor: usize,
+) -> Result<usize, i32> {
+    if width == 0 || cursor > bytes.len() || cursor % width != 0 || bytes.len() % width != 0 {
+        return Err(-libc::EINVAL);
+    }
+    let room = window.buf.capacity().checked_sub(window.len()).ok_or(-libc::EPROTO)?;
+    let next = cursor + (room / width * width).min(bytes.len() - cursor);
+    // append can compact here, but this bound prevents reserve or growth.
+    window.append(bytes.get(cursor..next).ok_or(-libc::EPROTO)?);
+    Ok(next)
+}
+
 /// Background thread: pulls decoded PCM from appsink, writes to ALSA via mmap.
 ///
 /// Design notes:
@@ -860,8 +4800,14 @@ fn alsa_mmap_writer_thread(
     mut accum: AudioByteWindow,
     audio_format: MmapAudioFormat,
     stop: Arc<AtomicBool>,
+    playback_intent: Arc<AtomicBool>,
+    prime_gate: Arc<AtomicU64>,
+    mut intake: MmapOrderedIntake,
+    media_epoch: Arc<AtomicU64>,
+    fatal_bus: Arc<Mutex<FatalBusState>>,
     events: ThreadEventQueue,
     diagnostics: MmapThreadDiagnosticsHandle,
+    fd04_delivery: Option<&Fd04Delivery>,
 ) {
     // Prevent the CPU from entering deep C-states (C2+) during playback.
     // Deep C-states have wakeup latencies of 100–300 µs; keeping the CPU in
@@ -889,122 +4835,302 @@ fn alsa_mmap_writer_thread(
     // hold the pre-warmed handle until actual playback begins so the device
     // is already open when the user clicks play.
     let mut ever_playing = false;
+    let mut last_pcm_sample_at = std::time::Instant::now();
+    // Resolve the public startup-primer default and explicit environment overrides.
+    let startup_silence_ms = rem2n10_prime_ms_from_env();
+    let mut pending_first_sample: Option<MmapHeldSample> = None;
+    let mut window_rate = None;
+    let mut source_epoch = intake.fence.word();
+    let mut source_media = media_epoch.load(Ordering::Acquire);
+    let mut source_owner: Option<Arc<FatalAttempt>> = None;
+    let mut source_owner_captured = false;
+    let width = audio_format.frame_bytes;
+    let mut retry_pending = false;
+    let mut retried_without_progress = false;
+    let mut music = MmapMusicProgress::default();
+    let mut fd04 = Fd04Trace::new(fd04_delivery);
+    let mut fd04_handle_ordinal = 0u64;
+    let mut fd04_last_play = None;
     let mut dma_locked = false;
+    let mut finished_interval = None;
 
+    let result: Result<(), i32> = (|| {
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
+        let epoch = intake.fence.word();
+        if source_epoch != epoch {
+            let before = Fd04Trace::before(&music);
+            let outgoing = Fd04Site {
+                media: source_media,
+                attempt: source_owner.as_ref().map(|owner| owner.notification_id),
+                word: source_epoch,
+                play: fd04_last_play,
+                ..Fd04Site::default()
+            }.with_handle(ctx.as_ref(), fd04_handle_ordinal);
+            music.retire();
+            fd04.capture(before, &music, &accum, pending_first_sample.as_ref(),
+                width, outgoing, "fence", Fd04Detail::reason("source_cut", None));
+            let pending = MmapMusicProgress::pending(&accum, pending_first_sample.as_ref(), width)?;
+            music.reject_pending(&mut accum, &mut pending_first_sample, width)?;
+            eprintln!("[alsa-mmap] cancelled source interval={source_epoch} pending_frames={pending} music={music:?}");
+            fd04_last_play = None;
+            window_rate = None;
+            fd04.release_context(&mut ctx);
+            fd04 = Fd04Trace::new(fd04_delivery);
+            last_rate = 0;
+            open_fail_count = 0;
+            retry_pending = false;
+            retried_without_progress = false;
+            music = MmapMusicProgress::default();
+            source_epoch = epoch;
+            source_media = media_epoch.load(Ordering::Acquire);
+            source_owner = None;
+            source_owner_captured = false;
+        }
+        let token = prime_gate.load(Ordering::Acquire);
+        fd04_last_play = Some(token);
 
-        // Use a timed pull so track switches and app shutdown do not strand the
-        // writer thread inside an uninterruptible appsink wait.
-        let sample =
-            appsink.emit_by_name::<Option<gst::Sample>>("try-pull-sample", &[&100_000_000u64]);
-        let sample = match sample {
-            None => {
-                // Release the ALSA handle only once we have been actively
-                // playing.  Before the first play, keep a pre-warmed handle
-                // open so the device is ready immediately when play starts.
-                if ever_playing {
-                    ctx = None;
+        // Bind a live source interval before accepting its work.
+        // Never reassign an already captured outgoing owner.
+        // During a tentative seek, defer new ownership until the
+        // transaction resolves; do not consume unattributed PCM.
+        if !source_owner_captured
+            && token & 3 == REM2N10G_PLAYING
+            && matches!(
+                epoch & MMAP_FENCE_MASK,
+                MMAP_FENCE_OPEN | MMAP_FENCE_FLUSH_STOP
+            )
+        {
+            source_owner = {
+                let state = fatal_bus.lock().map_err(|_| -libc::EIO)?;
+
+                if intake.fence.word() == source_epoch
+                    && media_epoch.load(Ordering::Acquire) == source_media
+                    && prime_gate.load(Ordering::Acquire) == token
+                {
+                    state.mmap_interval_owner(&intake.fence, epoch)
+                } else {
+                    None
                 }
-                accum.clear();
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                // Pre-warm: while the pipeline is idle (NULL/READY) and before
-                // the first play, open the ALSA device in the background.  This
-                // is especially important after switching away from the PipeWire
-                // driver: PipeWire releases its hold on the ALSA device
-                // asynchronously, so retrying here (with backoff) ensures the
-                // device is free before the user clicks play.
-                // Once ever_playing is set, do NOT pre-warm: the device will be
-                // opened on demand when the next sample arrives (line ~1000).
-                // Pre-warming after ever_playing would create an open/close
-                // tight-loop because ctx is dropped unconditionally above
-                // (line 908) on every no-sample iteration.
-                if ctx.is_none() && idle_open_attempts < 20 && !ever_playing {
-                    let rate = if last_rate > 0 { last_rate } else { 44100 };
-                    let pf = frames_for_duration_us(period_us, rate, 64, 4096);
-                    let bf = frames_for_duration_us(
-                        target_buffer_us,
-                        rate,
-                        pf.saturating_mul(2),
-                        16_384,
-                    );
-                    match AlsaMmapCtx::open(
-                        &device,
-                        rate,
-                        pf as u32,
-                        bf as u32,
-                        audio_format.alsa_format,
-                        audio_format.frame_bytes,
-                        audio_format.log_label,
-                    ) {
-                        Ok(c) => {
-                            eprintln!(
-                                "[alsa-mmap] pre-warmed {} format={} rate={}",
-                                device, c.format_label, c.rate
-                            );
-                            update_mmap_thread_diagnostics(&diagnostics, |state| {
-                                state.negotiated_rate = c.rate;
-                                state.period_frames = c.period_frames;
-                                state.buffer_frames = c.buffer_frames;
-                            });
-                            last_rate = rate;
-                            idle_open_attempts = 0;
-                            if !dma_locked {
-                                unsafe { libc::mlockall(libc::MCL_CURRENT) };
-                                dma_locked = true;
-                            }
-                            ctx = Some(c);
-                        }
-                        Err(e) => {
-                            idle_open_attempts += 1;
-                            eprintln!(
-                                "[alsa-mmap] pre-warm attempt {}: {} \
-                                 — device busy (PipeWire still releasing?)",
-                                idle_open_attempts, e
-                            );
-                            if idle_open_attempts == 3 {
-                                push_thread_event(
-                                    &events,
-                                    EVT_ERROR,
-                                    format!(
-                                        "alsa-mmap open failed after {} attempts: {}",
-                                        idle_open_attempts, e
-                                    ),
-                                );
-                            }
-                            let backoff_ms = if idle_open_attempts <= 5 { 200 } else { 300 };
-                            thread::sleep(Duration::from_millis(backoff_ms));
-                            continue;
-                        }
-                    }
-                }
-                // In NULL/READY or during short route rebuild gaps, appsink can
-                // return immediately without blocking. Back off a little here so
-                // the realtime thread does not busy-spin while no PCM is flowing.
+            };
+
+            source_owner_captured = source_owner.is_some();
+
+            if !source_owner_captured {
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            Some(s) => s,
+        }
+        let fd04_site = Fd04Site {
+            media: source_media,
+            attempt: source_owner.as_ref().map(|owner| owner.notification_id),
+            word: source_epoch,
+            play: Some(token),
+            ..Fd04Site::default()
+        };
+        let cancellation_fence = Arc::clone(&intake.fence);
+        let media = source_media;
+        let output_cancelled = || !mmap_output_owner_live(
+            stop.load(Ordering::Acquire), epoch, cancellation_fence.word(),
+            media, media_epoch.load(Ordering::Acquire), prime_gate.load(Ordering::Acquire),
+        );
+        let cancelled = || output_cancelled() || !rem2n10g_is_current_play(&prime_gate, token);
+        if epoch & MMAP_FENCE_MASK == MMAP_FENCE_FLUSHING || token & 3 == REM2N10G_PAUSED {
+            if token & 3 == REM2N10G_PAUSED && ever_playing && ctx.is_some() {
+                let site = fd04_site.with_handle(ctx.as_ref(), fd04_handle_ordinal);
+                let outcome = fd04.retire(&mut ctx, &mut music, true, &output_cancelled,
+                    &accum, pending_first_sample.as_ref(), width, site, "pause");
+                last_rate = 0;
+                eprintln!("[pi6-2-r] pause retirement word={epoch} retained_bytes={} result={outcome:?}", accum.len());
+            }
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let held = &mut pending_first_sample;
+        let mut service_pending = retry_pending && accum.len() != 0;
+        let mut finishing = None;
+        if held.is_none() && !service_pending {
+            let pulled = if token & 3 == REM2N10G_PLAYING {
+                intake.pull(&appsink, epoch).map_err(|error| {
+                    eprintln!("[alsa-mmap] ordered intake fault: {error}");
+                    -libc::EPROTO
+                })?
+            } else {
+                MmapPulled::Empty
+            };
+            match pulled {
+            MmapPulled::Empty => {
+                if intake.fence.word() != epoch {
+                    continue;
+                }
+                if rem2n10k_may_drain_eos(media, media, token)
+                    && !cancelled() && finished_interval != Some((epoch, token))
+                    && intake.fence.published_word.load(Ordering::Acquire) != epoch
+                    && intake.fence.receipt(epoch).is_some() && intake.order.allows(epoch, intake.fence.word())
+                    && appsink.property::<bool>("eos")
+                {
+                    finishing = Some(media);
+                    let (frames, reopens) = mmap_eos_residual(accum.len(), width, ctx.is_some())?;
+                    service_pending = frames != 0;
+                    eprintln!("[pi6-2] endpoint-exhausted media={media} word={epoch} play={token} residual_bytes={} reopens={reopens}",
+                        accum.len());
+                }
+                if let Some(media) = finishing.filter(|_| !service_pending) {
+                    let site = fd04_site.with_handle(ctx.as_ref(), fd04_handle_ordinal);
+                    complete_mmap_writer_observed(&intake.fence, &mut ctx, &mut music, &accum,
+                        width, media, epoch, token, &cancelled, &output_cancelled,
+                        Some((&mut fd04, site))).or_else(|rc| {
+                        if rc == -libc::ECANCELED { Ok(()) } else { Err(rc) }
+                    })?;
+                    if !cancelled() { finished_interval = Some((epoch, token)); }
+                    last_rate = 0;
+                    continue;
+                }
+                if finishing.is_none() {
+                    let retain_alsa = ever_playing && mmap_should_retain_alsa_during_sample_gap(
+                        playback_intent.load(Ordering::Acquire), last_pcm_sample_at.elapsed());
+                    if !retain_alsa && ever_playing && ctx.is_some() {
+                        let site = fd04_site.with_handle(ctx.as_ref(), fd04_handle_ordinal);
+                        let checkpoint = fd04.retire(&mut ctx, &mut music, false, &output_cancelled,
+                            &accum, held.as_ref(), width, site, "gap");
+                        last_rate = 0;
+                        eprintln!("[alsa-mmap] gap released PCM retained_bytes={} rate={window_rate:?} music={music:?} checkpoint={checkpoint:?}", accum.len());
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Pre-warm: while the pipeline is idle (NULL/READY) and before
+                    // the first play, open the ALSA device in the background.  This
+                    // is especially important after switching away from the PipeWire
+                    // driver: PipeWire releases its hold on the ALSA device
+                    // asynchronously, so retrying here (with backoff) ensures the
+                    // device is free before the user clicks play.
+                    // Once ever_playing is set, do NOT pre-warm: the device will be
+                    // opened on demand when the next sample arrives (line ~1000).
+                    // Pre-warming after ever_playing would create an open/close
+                    // tight-loop because ctx is dropped unconditionally above
+                    // (line 908) on every no-sample iteration.
+                    if ctx.is_none() && idle_open_attempts < 20 && !ever_playing {
+                        let rate = if last_rate > 0 { last_rate } else { 44100 };
+                        let pf = frames_for_duration_us(period_us, rate, 64, 4096);
+                        let bf = frames_for_duration_us(
+                            target_buffer_us,
+                            rate,
+                            pf.saturating_mul(2),
+                            16_384,
+                        );
+                        match AlsaMmapCtx::open(
+                            &device,
+                            rate,
+                            pf as u32,
+                            bf as u32,
+                            audio_format.alsa_format,
+                            audio_format.frame_bytes,
+                            audio_format.log_label,
+                        ) {
+                            Ok(c) => {
+                                eprintln!(
+                                    "[alsa-mmap] pre-warmed {} format={} rate={}",
+                                    device, c.format_label, c.rate
+                                );
+                                update_mmap_thread_diagnostics(&diagnostics, |state| {
+                                    state.negotiated_rate = c.rate;
+                                    state.period_frames = c.period_frames;
+                                    state.buffer_frames = c.buffer_frames;
+                                });
+                                last_rate = rate;
+                                idle_open_attempts = 0;
+                                if !dma_locked {
+                                    unsafe { libc::mlockall(libc::MCL_CURRENT) };
+                                    dma_locked = true;
+                                }
+                                fd04_handle_ordinal = fd04_handle_ordinal.saturating_add(1);
+                                ctx = Some(c);
+                            }
+                            Err(e) => {
+                                idle_open_attempts += 1;
+                                eprintln!(
+                                    "[alsa-mmap] pre-warm attempt {}: {} \
+                                     — device busy (PipeWire still releasing?)",
+                                    idle_open_attempts, e
+                                );
+                                let backoff_ms = if idle_open_attempts <= 5 { 200 } else { 300 };
+                                thread::sleep(Duration::from_millis(backoff_ms));
+                                continue;
+                            }
+                        }
+                    }
+                    // In NULL/READY or during short route rebuild gaps, appsink can
+                    // return immediately without blocking. Back off a little here so
+                    // the realtime thread does not busy-spin while no PCM is flowing.
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            }
+                MmapPulled::Event => continue,
+                MmapPulled::Stale(sample) => {
+                    let frames = mmap_attributable_bytes(&sample, audio_format).unwrap_or(0) / width;
+                    music.reject_arrival(u64::try_from(frames).map_err(|_| -libc::EPROTO)?,
+                        &accum, None, width)?;
+                    let bytes = sample.buffer().map_or(0, |buffer| buffer.size());
+                    eprintln!("[alsa-mmap] unowned source bytes={bytes} frames={frames}");
+                    if intake.fence.word() == epoch && !stop.load(Ordering::Acquire) {
+                        return Err(-libc::EPROTO);
+                    }
+                    continue;
+                }
+                MmapPulled::Sample(sample) => {
+                    let current_gate = prime_gate.load(Ordering::Acquire);
+                    let bytes = sample.buffer().map_or(0, |buffer| buffer.size());
+                    let frames = mmap_attributable_bytes(&sample, audio_format).unwrap_or(0) / width;
+                    let frames = u64::try_from(frames).map_err(|_| -libc::EPROTO)?;
+                    if !rem2n10g_preserve_pending_sample(epoch, intake.fence.word(), current_gate)
+                        || stop.load(Ordering::Acquire)
+                    {
+                        music.reject_arrival(frames, &accum, None, width)?;
+                        eprintln!("[alsa-mmap] source pull cancelled bytes={bytes} frames={frames}");
+                        continue;
+                    }
+                    let incoming = match MmapHeldSample::new(sample, audio_format) {
+                        Ok(incoming) => incoming,
+                        Err(rc) => {
+                            music.reject_arrival(frames, &accum, None, width)?;
+                            eprintln!("[alsa-mmap] invalid source geometry bytes={bytes} rc={rc}");
+                            return Err(rc);
+                        }
+                    };
+                    if incoming.bytes == 0 {
+                        continue;
+                    }
+                    music.admit(incoming, &accum, held, width)?;
+                    ever_playing = true;
+                    last_pcm_sample_at = std::time::Instant::now();
+                    idle_open_attempts = 0;
+                }
+            }
+        }
+
+        if cancelled() {
+            continue;
+        }
+        let rate = if accum.len() != 0 {
+            window_rate.ok_or(-libc::EPROTO)?
+        } else {
+            held.as_ref().map(|sample| sample.rate).ok_or(-libc::EPROTO)?
         };
 
-        // First sample received — switch to active-playback mode.
-        ever_playing = true;
-        idle_open_attempts = 0;
-
-        // Detect sample rate; (re)open ALSA when it changes.
-        let rate = sample
-            .caps()
-            .and_then(|c| c.structure(0))
-            .and_then(|s| s.get::<i32>("rate").ok())
-            .unwrap_or(44100) as u32;
-
         if ctx.is_none() || rate != last_rate {
-            ctx = None; // Drop old ctx → closes ALSA via Drop
-            accum.clear();
+            let site = fd04_site.with_handle(ctx.as_ref(), fd04_handle_ordinal);
+            if let Err(rc) = fd04.retire(&mut ctx, &mut music, false, &output_cancelled,
+                &accum, held.as_ref(), width, site, "rate") {
+                eprintln!("[pi6-2] rate retirement incomplete rc={rc}");
+            }
+            if cancelled() {
+                last_rate = 0;
+                continue;
+            }
             let period_frames = frames_for_duration_us(period_us, rate, 64, 4096);
             let buffer_frames = frames_for_duration_us(
                 target_buffer_us,
@@ -1038,6 +5164,7 @@ fn alsa_mmap_writer_thread(
                         unsafe { libc::mlockall(libc::MCL_CURRENT) };
                         dma_locked = true;
                     }
+                    fd04_handle_ordinal = fd04_handle_ordinal.saturating_add(1);
                     ctx = Some(c);
                 }
                 Err(e) => {
@@ -1051,25 +5178,22 @@ fn alsa_mmap_writer_thread(
                          Try: systemctl --user stop pipewire pipewire-pulse",
                         open_fail_count, e
                     );
-                    // Notify the UI on the first threshold so the user sees an
-                    // error promptly, but keep retrying — the device may become
-                    // available within a few seconds (e.g. PipeWire releasing it).
-                    if open_fail_count == 3 {
-                        push_thread_event(
-                            &events,
-                            EVT_ERROR,
-                            format!(
-                                "alsa-mmap open failed after {} attempts: {}",
-                                open_fail_count, e
-                            ),
-                        );
-                    }
-                    // Give up only after a sustained run of failures (~20 × backoff ≈ 4 s).
                     if open_fail_count >= 20 {
                         eprintln!(
                             "[alsa-mmap] giving up after {} failures, stopping mmap thread",
                             open_fail_count
                         );
+                        publish_mmap_worker_failure(
+                            &events,
+                            source_owner.as_ref(),
+                            source_media,
+                            source_epoch,
+                            format!("alsa-mmap open retry exhausted: {e}"),
+                        );
+                        let before = Fd04Trace::before(&music);
+                        music.uncertain = true;
+                        fd04.capture(before, &music, &accum, held.as_ref(), width,
+                            fd04_site, "open", Fd04Detail::reason("open_retry_exhausted", None));
                         break;
                     }
                     // Back off between open attempts so PipeWire/WirePlumber has time
@@ -1082,60 +5206,538 @@ fn alsa_mmap_writer_thread(
             }
         }
 
-        let period_bytes = {
-            let ctx = ctx.as_ref().unwrap();
-            ctx.period_frames * ctx.frame_bytes
-        };
 
-        // Accumulate incoming PCM bytes.
-        if let Some(buf) = sample.buffer() {
-            if let Ok(map) = buf.map_readable() {
-                accum.append(map.as_slice());
+        let output = ctx.as_mut().ok_or(-libc::EPROTO)?;
+        let period_bytes = mmap_byte_len(output.period_frames, width)
+            .filter(|bytes| *bytes != 0 && *bytes <= accum.buf.capacity()).ok_or(-libc::EPROTO)?;
+        if output.rate != rate || output.frame_bytes != width || output.format_label != audio_format.log_label {
+            return Err(-libc::EPROTO);
+        }
+
+        let primer_needed = startup_silence_ms > 0 && !output.startup_silence_sent;
+        let began = std::time::Instant::now();
+        let primer = output.rem2n10_prime_once(startup_silence_ms, &cancelled);
+        if primer.progress.invalidated_through.is_some() && music.exposed {
+            let before = Fd04Trace::before(&music);
+            music.retire();
+            fd04.capture(before, &music, &accum, held.as_ref(), width,
+                fd04_site.with_handle(Some(output), fd04_handle_ordinal),
+                "primer", Fd04Detail {
+                    reason: "primer_invalidation",
+                    report_through: primer.progress.invalidated_through,
+                    report_rc: Some(primer.status.err().unwrap_or(0)),
+                    ..Fd04Detail::default()
+                });
+        }
+        if let Err(rc) = primer.status {
+            if rc != -libc::ECANCELED {
+                eprintln!("[alsa-mmap] startup silence failed accepted={} rc={rc}", primer.progress.accepted);
+                return Err(rc);
+            }
+            // A partially sent primer can be dropped if it exposed no music.
+            if !music.exposed {
+                ctx = None;
+                last_rate = 0;
+            }
+            retry_pending = accum.len() != 0;
+            continue;
+        }
+        if primer_needed {
+            eprintln!(
+                "[rem2n10g] prime-complete rate={} frames={} ms={} wall_ms={} source_first_pcm_preserved=yes",
+                rate, primer.progress.accepted, startup_silence_ms, began.elapsed().as_millis(),
+            );
+        }
+
+        let rate_change = held.as_ref().is_some_and(|sample| sample.rate != rate);
+        if let Some(sample) = held.as_mut().filter(|_| !rate_change) {
+            window_rate = Some(rate);
+            if sample.stage(&mut accum, width)? {
+                *held = None;
             }
         }
 
-        // Write complete periods to ALSA.
+        music.check(&accum, held.as_ref(), width)?;
+
+        // Service the window before pulling again. A different-rate held sample
+        // stays held while the old-rate residual is submitted at its original rate.
         let mut write_failed = None;
-        while accum.len() >= period_bytes {
-            let frames = ctx.as_ref().map(|c| c.period_frames).unwrap_or(0);
-            let rc = {
-                let ctx = ctx.as_mut().unwrap();
-                let src = accum.peek_prefix(period_bytes).unwrap_or(&[]);
-                ctx.mmap_write(src, frames, &stop)
-            };
-            if let Err(rc) = rc {
-                write_failed = Some(rc);
+        while accum.len() >= period_bytes
+            || (rate_change || service_pending) && accum.len() != 0
+        {
+            let bytes = accum.len().min(period_bytes);
+            let frames = rem2n10k_tail_frame_count(bytes, width).ok_or(-libc::EPROTO)?;
+            let src = accum.peek_prefix(bytes).ok_or(-libc::EPROTO)?;
+            let report = output.mmap_write(src, frames, &cancelled);
+            let accepted = report.progress.accepted;
+            let status = fd04.account_write(report, &mut music, &mut accum, held.as_ref(), width,
+                fd04_site.with_handle(Some(output), fd04_handle_ordinal),
+                if finishing.is_some() { "tail" } else { "stream" });
+            if accepted != 0 {
+                retried_without_progress = false;
+            }
+            if let Err(failure) = status {
+                write_failed = Some(failure);
                 break;
             }
-            accum.consume(period_bytes);
         }
-        if let Some(rc) = write_failed {
-            if stop.load(Ordering::Relaxed) || rc == -125 {
-                break;
+        retry_pending = false;
+        if let Some(media) = finishing {
+            if let Some((rc, detail)) = write_failed {
+                // Account has already consumed the exact accepted prefix.
+                // Pause or a fast Pause/Resume leaves the handle for its owner.
+                if rc == -libc::ECANCELED {
+                    continue;
+                }
+                let before = Fd04Trace::before(&music);
+                music.uncertain = true;
+                fd04.capture(before, &music, &accum, held.as_ref(), width,
+                    fd04_site.with_handle(ctx.as_ref(), fd04_handle_ordinal),
+                    "tail", Fd04Detail::write_failure(detail, "tail_write_failure", rc));
+                music.retire();
+                drop(ctx.take());
+                return Err(rc);
             }
+            let site = fd04_site.with_handle(ctx.as_ref(), fd04_handle_ordinal);
+            complete_mmap_writer_observed(&intake.fence, &mut ctx, &mut music, &accum,
+                width, media, epoch, token, &cancelled, &output_cancelled,
+                Some((&mut fd04, site))).or_else(|rc| {
+                        if rc == -libc::ECANCELED { Ok(()) } else { Err(rc) }
+                    })?;
+            if !cancelled() { finished_interval = Some((epoch, token)); }
+            last_rate = 0;
+            continue;
+        }
+        if let Some((rc, detail)) = write_failed {
+            retry_pending = accum.len() != 0;
+            if rc == -libc::ECANCELED {
+                continue;
+            }
+            let before = Fd04Trace::before(&music);
+            music.retire();
+            fd04.capture(before, &music, &accum, held.as_ref(), width,
+                fd04_site.with_handle(ctx.as_ref(), fd04_handle_ordinal),
+                "retry", Fd04Detail::write_failure(detail, "forced_handle_drop", rc));
+            ctx = None;
+            last_rate = 0;
             update_mmap_thread_diagnostics(&diagnostics, |state| {
                 state.device_resets = state.device_resets.saturating_add(1);
             });
-            push_thread_event(
-                &events,
-                EVT_ERROR,
-                format!("alsa-mmap write failed rc={rc}; resetting device"),
-            );
-            ctx = None;
-            last_rate = 0;
-            accum.clear();
+            if rc == -libc::EPROTO || retried_without_progress {
+                return Err(rc);
+            }
+            retried_without_progress = true;
+            eprintln!("[alsa-mmap] retrying write rc={rc} retained_bytes={}", accum.len());
         }
     }
-    // ctx drops here → snd_pcm_drop + snd_pcm_close via AlsaMmapCtx::drop
+    Ok(())
+    })();
+    let exit_site = Fd04Site {
+        media: source_media,
+        attempt: source_owner.as_ref().map(|owner| owner.notification_id),
+        word: source_epoch,
+        play: fd04_last_play,
+        ..Fd04Site::default()
+    }.with_handle(ctx.as_ref(), fd04_handle_ordinal);
+    let before = Fd04Trace::before(&music);
+    music.retire();
+    fd04.capture(before, &music, &accum, pending_first_sample.as_ref(),
+        width, exit_site, "exit",
+        Fd04Detail::reason("writer_exit_exposure", result.err()));
+    let pending = MmapMusicProgress::pending(&accum, pending_first_sample.as_ref(), width);
+    let settled = music.reject_pending(&mut accum, &mut pending_first_sample, width);
+    if let Err(rc) = result.and(settled) {
+        let before = Fd04Trace::before(&music);
+        music.uncertain = true;
+        fd04.capture(before, &music, &accum, pending_first_sample.as_ref(),
+            width, exit_site, "exit",
+            Fd04Detail::reason("writer_exit_failure", Some(rc)));
+        publish_mmap_worker_failure(
+            &events,
+            source_owner.as_ref(),
+            source_media,
+            source_epoch,
+            format!("alsa-mmap custody stopped: {}", format_errno(rc.saturating_neg())),
+        );
+    }
+    eprintln!("[alsa-mmap] writer-final music={music:?} pending_frames_before_exit={pending:?}");
+    fd04.release_context(&mut ctx);
 }
 
 // ---------------------------------------------------------------------------
 
 type EventCallback = extern "C" fn(c_int, *const c_char, *mut c_void);
+
+// Additive ABI. The original callback and its event numbers
+// remain available without modification.
+//
+// Arguments: event, message, provenance, attempt_id, user_data.
+type EventCallbackV2 = extern "C" fn(
+    c_int, *const c_char, c_int, u64, *mut c_void,
+);
+
+const FD02_NOTIFY_ORDINARY: c_int = 0;
+const FD02_NOTIFY_FATAL: c_int = 1;
+const FD02_NOTIFY_INITIALIZATION: c_int = 2;
+const FD02_NOTIFY_HISTORICAL: c_int = 3;
+const FD02_NOTIFY_COMMITTED: c_int = 4;
+const FD02_NOTIFY_OUTPUT_UNAVAILABLE: c_int = 5;
+const FD02_NOTIFY_UNRESOLVED: c_int = 6;
 const EVT_STATE: c_int = 1;
 const EVT_ERROR: c_int = 2;
 const EVT_EOS: c_int = 3;
 const EVT_TAG: c_int = 4;
+
+/// A delayed bus message may advance only its original media generation.
+fn eos_epoch_current(stamped: u64, current: u64) -> bool {
+    stamped != 0 && stamped == current
+}
+
+// REM-2N10-K: natural completion is distinct from user Stop. Do not accept
+// stale/paused/cancelled media as a reason to drain or to admit a full listen.
+fn rem2n10k_may_drain_eos(eos_epoch: u64, media_epoch: u64, play_gate: u64) -> bool {
+    eos_epoch_current(eos_epoch, media_epoch)
+        && (play_gate & 3) == REM2N10G_PLAYING
+}
+
+fn rem2n10k_tail_frame_count(bytes: usize, frame_bytes: usize) -> Option<usize> {
+    if frame_bytes == 0 || bytes % frame_bytes != 0 {
+        None
+    } else {
+        Some(bytes / frame_bytes)
+    }
+}
+
+fn mmap_eos_residual(bytes: usize, width: usize, live_context: bool) -> Result<(usize, bool), i32> {
+    let frames = rem2n10k_tail_frame_count(bytes, width).ok_or(-libc::EPROTO)?;
+    Ok((frames, frames != 0 && !live_context))
+}
+
+// Values from snd_pcm_state_t and snd_pcm_type_t in ALSA pcm.h.
+struct MmapDrainProof {
+    pcm_type: c_int,
+    saw_draining: bool,
+}
+
+impl MmapDrainProof {
+    fn new(before: c_int, pcm_type: c_int) -> Result<Self, i32> {
+        match before {
+            2 | 3 => Ok(Self {
+                pcm_type, saw_draining: false,
+            }),
+            4 => Err(-libc::EPIPE),
+            7 => Err(-libc::ESTRPIPE),
+            8 => Err(-libc::ENODEV),
+            _ => Err(-libc::ENODATA),
+        }
+    }
+
+    fn observe(&mut self, rc: c_int, state: c_int) -> Result<bool, i32> {
+        if rc != 0 && rc != -libc::EAGAIN {
+            return Err(rc);
+        }
+        match state {
+            // PI3C-A1B qualified the direct NULL contract, including PREPARED.
+            // Other backends can prove a natural transition through DRAINING.
+            1 if self.saw_draining || rc == 0 && self.pcm_type == 4 => Ok(true),
+            1 => Err(-libc::ENODATA),
+            5 => {
+                self.saw_draining = true;
+                Ok(false)
+            }
+            3 => Ok(false),
+            4 => Err(-libc::EPIPE),
+            7 => Err(-libc::ESTRPIPE),
+            8 => Err(-libc::ENODEV),
+            _ => Err(-libc::EIO),
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod fd04_fast_drain_tests {
+    use super::*;
+
+    #[test]
+    fn immediate_direct_hw_setup_is_not_natural_completion() {
+        for initial in [2, 3] {
+            for rc in [0, -libc::EAGAIN] {
+                let mut proof =
+                    MmapDrainProof::new(initial, 0).unwrap();
+
+                assert_eq!(
+                    proof.observe(rc, 1),
+                    Err(-libc::ENODATA),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reviewed_pointer_discontinuity_cannot_upgrade_completion() {
+        // IM5-E2 counterexample:
+        // ring=1024, period=128, appl=2048, hw=2016,
+        // before_avail=992, after_hw=2048, after_avail=1024.
+        //
+        // The PCM observation is indistinguishable from a genuine
+        // fast drain. Pointer observations no longer participate
+        // in successful terminal qualification.
+        let mut proof =
+            MmapDrainProof::new(3, 0).unwrap();
+
+        assert_eq!(
+            proof.observe(-libc::EAGAIN, 1),
+            Err(-libc::ENODATA),
+        );
+    }
+
+    #[test]
+    fn running_then_unobserved_setup_remains_ambiguous() {
+        let mut proof =
+            MmapDrainProof::new(3, 0).unwrap();
+
+        assert_eq!(
+            proof.observe(-libc::EAGAIN, 3),
+            Ok(false),
+        );
+
+        assert_eq!(
+            proof.observe(-libc::EAGAIN, 1),
+            Err(-libc::ENODATA),
+        );
+    }
+
+    #[test]
+    fn invalid_initial_states_cannot_certify_completion() {
+        for (state, error) in [
+            (0, -libc::ENODATA),
+            (1, -libc::ENODATA),
+            (4, -libc::EPIPE),
+            (5, -libc::ENODATA),
+            (7, -libc::ESTRPIPE),
+            (8, -libc::ENODEV),
+        ] {
+            assert!(matches!(
+                MmapDrainProof::new(state, 0),
+                Err(rc) if rc == error
+            ));
+        }
+    }
+
+    #[test]
+    fn fatal_and_cancelled_drain_results_cannot_be_upgraded() {
+        for rc in [
+            -libc::ECANCELED,
+            -libc::EPIPE,
+            -libc::ESTRPIPE,
+            -libc::ENODEV,
+            -libc::EIO,
+            -libc::ETIMEDOUT,
+            -libc::ENODATA,
+        ] {
+            let mut proof =
+                MmapDrainProof::new(3, 0).unwrap();
+
+            assert_eq!(
+                proof.observe(-libc::EAGAIN, 5),
+                Ok(false),
+            );
+
+            assert_eq!(
+                proof.observe(rc, 1),
+                Err(rc),
+            );
+        }
+    }
+
+    #[test]
+    fn existing_null_and_observed_draining_paths_remain_valid() {
+        for initial in [2, 3] {
+            let mut proof =
+                MmapDrainProof::new(initial, 4).unwrap();
+
+            assert_eq!(proof.observe(0, 1), Ok(true));
+        }
+
+        for pcm_type in [0, 4, 5] {
+            let mut proof =
+                MmapDrainProof::new(3, pcm_type).unwrap();
+
+            assert_eq!(
+                proof.observe(-libc::EAGAIN, 5),
+                Ok(false),
+            );
+
+            assert_eq!(
+                proof.observe(-libc::EAGAIN, 1),
+                Ok(true),
+            );
+        }
+    }
+
+    #[test]
+    fn non_null_unobserved_setup_remains_unqualified() {
+        for pcm_type in [0, 5] {
+            let mut proof =
+                MmapDrainProof::new(3, pcm_type).unwrap();
+
+            assert_eq!(
+                proof.observe(0, 1),
+                Err(-libc::ENODATA),
+            );
+        }
+    }
+}
+
+
+const MMAP_DRAIN_MAX: Duration = Duration::from_millis(2_500);
+
+fn mmap_pause_drain_budget(ring: usize, rate: u32) -> Duration {
+    mmap_progress_budget(ring, rate).min(MMAP_DRAIN_MAX)
+}
+
+#[cfg(test)]
+fn retire_mmap_output(ctx: &mut Option<AlsaMmapCtx>, music: &mut MmapMusicProgress,
+    paused: bool, cancelled: &impl Fn() -> bool,
+) -> Result<(), i32> {
+    retire_mmap_output_observed(ctx, music, paused, cancelled, &mut Fd04Drain::default())
+}
+
+fn retire_mmap_output_observed(ctx: &mut Option<AlsaMmapCtx>, music: &mut MmapMusicProgress,
+    paused: bool, cancelled: &impl Fn() -> bool, fd04: &mut Fd04Drain,
+) -> Result<(), i32> {
+    let mut output = ctx.take();
+    let result = if music.exposed {
+        match output.as_mut() {
+            Some(output) => {
+                let budget = if paused {
+                    mmap_pause_drain_budget(output.buffer_frames, output.rate)
+                } else {
+                    MMAP_DRAIN_MAX
+                };
+                output.rem2n10k_drain_natural(budget, cancelled, fd04)
+            }
+            None => Err(-libc::EPROTO),
+        }
+    } else {
+        check_mmap_cancelled(cancelled)
+    };
+    music.finish_retirement(result);
+    drop(output);
+    result
+}
+
+#[cfg(test)]
+fn complete_mmap_writer(fence: &MmapIntakeFence, ctx: &mut Option<AlsaMmapCtx>,
+    music: &mut MmapMusicProgress, window: &AudioByteWindow, width: usize,
+    media: u64, word: u64, play: u64, cancelled: &impl Fn() -> bool,
+    output_cancelled: &impl Fn() -> bool,
+) -> Result<(), i32> {
+    complete_mmap_writer_observed(fence, ctx, music, window, width,
+        media, word, play, cancelled, output_cancelled, None)
+}
+
+fn complete_mmap_writer_observed(fence: &MmapIntakeFence, ctx: &mut Option<AlsaMmapCtx>,
+    music: &mut MmapMusicProgress, window: &AudioByteWindow, width: usize,
+    media: u64, word: u64, play: u64, cancelled: &impl Fn() -> bool,
+    output_cancelled: &impl Fn() -> bool,
+    mut fd04: Option<(&mut Fd04Trace<'_>, Fd04Site)>,
+) -> Result<(), i32> {
+    music.check(window, None, width)?;
+    let drain = match fd04.as_mut() {
+        Some((trace, site)) => trace.retire(ctx, music, false, output_cancelled,
+            window, None, width, *site, "terminal"),
+        None => retire_mmap_output_observed(
+            ctx, music, false, output_cancelled, &mut Fd04Drain::default()),
+    };
+    check_mmap_cancelled(cancelled)?;
+    if fence.receipt(word).is_none() {
+        return Ok(());
+    }
+    let outcome = drain.and_then(|()| {
+        if window.len() == 0 && music.rejected == 0 && !music.uncertain
+            && music.received != 0 && music.received == music.submitted
+        {
+            Ok(music.submitted)
+        } else {
+            Err(-libc::ENODATA)
+        }
+    });
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+        return Err(-libc::EIO);
+    }
+    let time = unsafe { time.assume_init() };
+    let completed_ns = u64::try_from(time.tv_sec).ok()
+        .and_then(|sec| sec.checked_mul(1_000_000_000))
+        .and_then(|ns| ns.checked_add(u64::try_from(time.tv_nsec).ok()?))
+        .ok_or(-libc::EOVERFLOW)?;
+    eprintln!("[pi6-2] writer-complete media={media} word={word} play={play} ns={completed_ns} outcome={outcome:?} music={music:?}");
+    *fence.writer_result.lock().map_err(|_| -libc::EPROTO)? =
+        Some(MmapWriterResult { media, word, play, outcome, completed_ns });
+    if let Some((trace, _)) = fd04 {
+        trace.emit();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod rem2n10k_natural_eos_tests {
+    use super::*;
+
+    #[test]
+    fn eos_requires_matching_media_epoch_and_playing_gate() {
+        assert!(rem2n10k_may_drain_eos(2, 2, REM2N10G_PLAYING));
+        assert!(rem2n10k_may_drain_eos(2, 2, 9)); // generation 2 + Playing
+        assert!(!rem2n10k_may_drain_eos(1, 2, REM2N10G_PLAYING));
+        assert!(!rem2n10k_may_drain_eos(0, 2, REM2N10G_PLAYING));
+        assert!(!rem2n10k_may_drain_eos(2, 2, REM2N10G_PAUSED));
+        assert!(!rem2n10k_may_drain_eos(2, 2, REM2N10G_STOP));
+    }
+
+    #[test]
+    fn nonblocking_drain_waits_for_alsa_setup_not_eagain() {
+        let mut proof = MmapDrainProof::new(3, 0).unwrap();
+        assert_eq!(proof.observe(-libc::EAGAIN, 3), Ok(false));
+        assert_eq!(proof.observe(-libc::EAGAIN, 1), Err(-libc::ENODATA));
+        assert_eq!(proof.observe(-libc::EAGAIN, 5), Ok(false));
+        assert_eq!(proof.observe(-libc::EAGAIN, 1), Ok(true));
+        assert_eq!(proof.observe(-libc::EAGAIN, 4), Err(-libc::EPIPE));
+        assert_eq!(proof.observe(-libc::EAGAIN, 7), Err(-libc::ESTRPIPE));
+        assert_eq!(proof.observe(-libc::EAGAIN, 8), Err(-libc::ENODEV));
+        assert_eq!(proof.observe(-libc::EAGAIN, 0), Err(-libc::EIO));
+    }
+
+    #[test]
+    fn final_partial_period_keeps_exact_original_frames() {
+        assert_eq!(rem2n10k_tail_frame_count(4936, 8), Some(617));
+        assert_eq!(rem2n10k_tail_frame_count(7680, 8), Some(960));
+        assert_eq!(rem2n10k_tail_frame_count(0, 8), Some(0));
+        assert_eq!(rem2n10k_tail_frame_count(7, 8), None);
+        assert_eq!(rem2n10k_tail_frame_count(8, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod eos_epoch_provenance_tests {
+    use super::eos_epoch_current;
+
+    #[test]
+    fn current_generation_matches() {
+        assert!(eos_epoch_current(1, 1));
+        assert!(eos_epoch_current(42, 42));
+    }
+
+    #[test]
+    fn stale_future_and_missing_epochs_are_rejected() {
+        assert!(!eos_epoch_current(1, 2));
+        assert!(!eos_epoch_current(3, 2));
+        assert!(!eos_epoch_current(0, 0));
+        assert!(!eos_epoch_current(0, 2));
+    }
+}
+
 
 fn json_escape(v: &str) -> String {
     let mut out = String::with_capacity(v.len() + 8);
@@ -1182,7 +5784,15 @@ pub struct Engine {
     uri: String,
     last_error: Option<String>,
     event_cb: Option<EventCallback>,
+    event_cb_v2: Option<EventCallbackV2>,
     event_user_data: *mut c_void,
+    // Independent native epoch: changes on each URI load or stop. EOS messages
+    // are stamped when the bus receives them, not when pump_events drains it.
+    media_epoch: Arc<AtomicU64>,
+    media_active: Arc<AtomicBool>,
+    eos_stamps: Arc<Mutex<VecDeque<(gst::Message, u64, Arc<FatalAttempt>)>>>,
+    fatal_bus: Arc<Mutex<FatalBusState>>,
+    completion_delivery: CompletionDelivery,
     playback_rate: f64,
     pitch_semitones: f64,
     spectrum_seq: u64,
@@ -1232,6 +5842,7 @@ impl Engine {
         value: &str,
         value_type: Option<&str>,
     ) -> Result<(), String> {
+        let deadline = Instant::now() + PIPEWIRE_METADATA_TIMEOUT;
         Self::ensure_pw_init();
         let result = (|| -> Result<(), String> {
             let mainloop = PwMainLoop::new(None).map_err(|e| format!("pw mainloop: {e}"))?;
@@ -1243,12 +5854,8 @@ impl Engine {
                 .get_registry()
                 .map_err(|e| format!("pw registry: {e}"))?;
 
-            use std::{cell::Cell, rc::Rc};
-            let done = Rc::new(Cell::new(false));
             let found_meta_id = Rc::new(Cell::new(u32::MAX));
 
-            let done_clone = done.clone();
-            let ml_quit = mainloop.clone();
             let found_clone = found_meta_id.clone();
 
             let _listener_reg = registry
@@ -1267,20 +5874,7 @@ impl Engine {
                 })
                 .register();
 
-            let pending = core.sync(0).map_err(|e| format!("pw sync: {e}"))?;
-            let _listener_core = core
-                .add_listener_local()
-                .done(move |id, seq| {
-                    if id == pw::core::PW_ID_CORE && seq == pending {
-                        done_clone.set(true);
-                        ml_quit.quit();
-                    }
-                })
-                .register();
-
-            while !done.get() {
-                mainloop.run();
-            }
+            pipewire_metadata_sync(&core, &mainloop, deadline)?;
 
             let meta_id = found_meta_id.get();
             if meta_id == u32::MAX {
@@ -1297,25 +5891,13 @@ impl Engine {
             let metadata: PwMetadata = registry
                 .bind(&obj)
                 .map_err(|e| format!("pw bind metadata: {e}"))?;
+            if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(1) {
+                return Err("pw metadata deadline expired before write".into());
+            }
             metadata.set_property(0, key, value_type, Some(value));
             // set_property is asynchronous. Wait for a core sync round-trip so
             // subsequent readers are less likely to observe stale metadata.
-            let done3 = Rc::new(Cell::new(false));
-            let done3_clone = done3.clone();
-            let ml_quit3 = mainloop.clone();
-            let pending3 = core.sync(0).map_err(|e| format!("pw sync3: {e}"))?;
-            let _listener_core3 = core
-                .add_listener_local()
-                .done(move |id, seq| {
-                    if id == pw::core::PW_ID_CORE && seq == pending3 {
-                        done3_clone.set(true);
-                        ml_quit3.quit();
-                    }
-                })
-                .register();
-            while !done3.get() {
-                mainloop.run();
-            }
+            pipewire_metadata_sync(&core, &mainloop, deadline)?;
             Ok(())
         })();
         result
@@ -1359,9 +5941,10 @@ impl Engine {
         Self::pipewire_set_settings_metadata("clock.allowed-rates", &arr, None)
     }
 
-    fn pipewire_read_settings_metadata() -> Result<(i32, String, i32, i32), String> {
+    fn pipewire_read_settings_metadata() -> Result<(Option<i32>, String, i32, i32), String> {
+        let deadline = Instant::now() + PIPEWIRE_METADATA_TIMEOUT;
         Self::ensure_pw_init();
-        let result = (|| -> Result<(i32, String, i32, i32), String> {
+        let result = (|| -> Result<(Option<i32>, String, i32, i32), String> {
             let mainloop = PwMainLoop::new(None).map_err(|e| format!("pw mainloop: {e}"))?;
             let context = PwContext::new(&mainloop).map_err(|e| format!("pw context: {e}"))?;
             let core = context
@@ -1371,15 +5954,12 @@ impl Engine {
                 .get_registry()
                 .map_err(|e| format!("pw registry: {e}"))?;
 
-            let done = Rc::new(Cell::new(false));
             let found_meta_id = Rc::new(Cell::new(u32::MAX));
-            let force_rate = Rc::new(Cell::new(0i32));
+            let force_rate = Rc::new(Cell::new(None));
             let allowed_raw = Rc::new(RefCell::new(String::new()));
             let clock_quantum = Rc::new(Cell::new(0i32));
             let clock_rate = Rc::new(Cell::new(0i32));
 
-            let done_clone = done.clone();
-            let ml_quit = mainloop.clone();
             let found_clone = found_meta_id.clone();
 
             let _listener_reg = registry
@@ -1398,20 +5978,7 @@ impl Engine {
                 })
                 .register();
 
-            let pending = core.sync(0).map_err(|e| format!("pw sync: {e}"))?;
-            let _listener_core = core
-                .add_listener_local()
-                .done(move |id, seq| {
-                    if id == pw::core::PW_ID_CORE && seq == pending {
-                        done_clone.set(true);
-                        ml_quit.quit();
-                    }
-                })
-                .register();
-
-            while !done.get() {
-                mainloop.run();
-            }
+            pipewire_metadata_sync(&core, &mainloop, deadline)?;
 
             let meta_id = found_meta_id.get();
             if meta_id == u32::MAX {
@@ -1435,15 +6002,20 @@ impl Engine {
             let cr = clock_rate.clone();
             let _listener_meta = metadata
                 .add_listener_local()
-                .property(move |_subject, key, _ty, value| {
+                .property(move |subject, key, _ty, value| {
+                    if subject != 0 {
+                        return 0;
+                    }
                     let Some(k) = key else {
+                        fr.set(None);
+                        ar.borrow_mut().clear();
+                        cq.set(0);
+                        cr.set(0);
                         return 0;
                     };
                     let v = value.unwrap_or("").trim().to_string();
                     if k == "clock.force-rate" {
-                        if let Ok(parsed) = v.parse::<i32>() {
-                            fr.set(parsed.max(0));
-                        }
+                        fr.set(observed_pipewire_force_rate(value));
                     } else if k == "clock.allowed-rates" {
                         *ar.borrow_mut() = v;
                     } else if k == "clock.quantum" {
@@ -1460,22 +6032,7 @@ impl Engine {
                 .register();
 
             // Trigger one more sync to flush current metadata properties into listener.
-            let done2 = Rc::new(Cell::new(false));
-            let done2_clone = done2.clone();
-            let ml_quit2 = mainloop.clone();
-            let pending2 = core.sync(0).map_err(|e| format!("pw sync2: {e}"))?;
-            let _listener_core2 = core
-                .add_listener_local()
-                .done(move |id, seq| {
-                    if id == pw::core::PW_ID_CORE && seq == pending2 {
-                        done2_clone.set(true);
-                        ml_quit2.quit();
-                    }
-                })
-                .register();
-            while !done2.get() {
-                mainloop.run();
-            }
+            pipewire_metadata_sync(&core, &mainloop, deadline)?;
 
             let allowed = allowed_raw.borrow().clone();
             Ok((
@@ -1510,6 +6067,7 @@ impl Engine {
     }
 
     fn pipewire_query_app_node_latency_ms() -> Option<f64> {
+        let deadline = Instant::now() + PIPEWIRE_METADATA_TIMEOUT;
         Self::ensure_pw_init();
         let result = (|| -> Option<f64> {
             let mainloop = PwMainLoop::new(None).ok()?;
@@ -1517,11 +6075,8 @@ impl Engine {
             let core = context.connect(None).ok()?;
             let registry = core.get_registry().ok()?;
 
-            let done = Rc::new(Cell::new(false));
             let found_ms = Rc::new(Cell::new(-1.0f64));
 
-            let done_clone = done.clone();
-            let ml_quit = mainloop.clone();
             let found_clone = found_ms.clone();
 
             let pid_str = std::process::id().to_string();
@@ -1569,20 +6124,7 @@ impl Engine {
                 })
                 .register();
 
-            let pending = core.sync(0).ok()?;
-            let _listener_core = core
-                .add_listener_local()
-                .done(move |id, seq| {
-                    if id == pw::core::PW_ID_CORE && seq == pending {
-                        done_clone.set(true);
-                        ml_quit.quit();
-                    }
-                })
-                .register();
-
-            while !done.get() {
-                mainloop.run();
-            }
+            pipewire_metadata_sync(&core, &mainloop, deadline).ok()?;
 
             let v = found_ms.get();
             if v >= 0.0 {
@@ -2847,6 +7389,41 @@ impl Engine {
             }
         }
 
+        let media_epoch = Arc::new(AtomicU64::new(0));
+        let media_active = Arc::new(AtomicBool::new(false));
+        let eos_stamps: Arc<Mutex<VecDeque<(gst::Message, u64, Arc<FatalAttempt>)>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let fatal_bus = Arc::new(Mutex::new(FatalBusState::new()));
+
+        let playbin_bin = playbin.clone().downcast::<gst::Bin>()
+            .map_err(|_| "playbin is not a GstBin".to_string())?;
+
+        let registration = fatal_bus.clone();
+        playbin_bin.connect_deep_element_added(move |_root, _parent, element| {
+            if let Ok(mut state) = registration.lock() {
+                state.register(element.upcast_ref::<gst::Object>());
+            }
+        });
+
+        let retirement = fatal_bus.clone();
+        playbin_bin.connect_deep_element_removed(move |_root, _parent, element| {
+            if let Ok(mut state) = retirement.lock() {
+                state.detach(element.upcast_ref::<gst::Object>());
+            }
+        });
+
+        let source_registration = fatal_bus.clone();
+        playbin.connect("source-setup", false, move |values| {
+            if let Some(element) = values.get(1)
+                .and_then(|value| value.get::<gst::Element>().ok())
+            {
+                if let Ok(mut state) = source_registration.lock() {
+                    state.register(element.upcast_ref::<gst::Object>());
+                }
+            }
+            None
+        });
+
         // Elevate GStreamer streaming thread (decode/demux) priority.
         //
         // GStreamer posts GST_MESSAGE_STREAM_STATUS with type Enter from within
@@ -2856,14 +7433,47 @@ impl Engine {
         // require elevated privileges (nice range [-20,19]; -5 is reachable by
         // any process within its default nice range of [0,19]).
         if let Some(bus) = playbin.bus() {
-            bus.set_sync_handler(|_bus, msg| {
+            let eos_media_epoch = media_epoch.clone();
+            let eos_media_active = media_active.clone();
+            let eos_posted = eos_stamps.clone();
+            let fatal = fatal_bus.clone();
+
+            bus.set_sync_handler(move |_bus, msg| {
+                if publish_fatal_bus_message(&fatal, msg) {
+                    // The retained publication diagnostic is the single
+                    // delivery path for this intercepted error.
+                    return gst::BusSyncReply::Drop;
+                }
                 if let gst::MessageView::StreamStatus(ss) = msg.view() {
                     if ss.get().0 == gst::StreamStatusType::Enter {
                         unsafe { libc::nice(-5) };
                     }
                 }
+                if let gst::MessageView::Eos(..) = msg.view() {
+                    // The synchronous handler runs on the posting thread. It
+                    // captures identity before the asynchronous bus pump runs.
+                    let epoch = eos_media_epoch.load(Ordering::Acquire);
+                    if epoch != 0 && eos_media_active.load(Ordering::Acquire) {
+                        if let Ok(state) = fatal.lock() {
+                            if let Some(owner) =
+                                state.eos_owner(msg.seqnum())
+                            {
+                                if let Ok(mut pending) = eos_posted.lock() {
+                                    if pending.len() >= 64 {
+                                        pending.pop_front();
+                                    }
+                                    pending.push_back((
+                                        msg.clone(), epoch, owner.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 gst::BusSyncReply::Pass
             });
+        } else {
+            return Err("playbin has no application bus".to_string());
         }
 
         let dsp_config = DspGraphConfig::default();
@@ -2883,7 +7493,13 @@ impl Engine {
             uri: String::new(),
             last_error: None,
             event_cb: None,
+            event_cb_v2: None,
             event_user_data: ptr::null_mut(),
+            media_epoch,
+            media_active,
+            eos_stamps,
+            fatal_bus,
+            completion_delivery: CompletionDelivery::default(),
             playback_rate: 1.0,
             pitch_semitones: 0.0,
             spectrum_seq: 0,
@@ -2930,13 +7546,47 @@ impl Engine {
         driver_is_alsa_mmap(&self.output_driver)
     }
 
+    fn cancel_mmap_source(&self) {
+        if let Some(mmap) = self.mmap_sink.as_ref() {
+            rem2n10g_transition(&mmap.prime_gate, REM2N10G_STOP);
+            mmap.intake_fence.cut(MMAP_FENCE_CLOSED, false);
+            mmap.playback_intent.store(false, Ordering::Release);
+        }
+    }
+
     fn set_state(&mut self, state: gst::State) -> c_int {
+        self.completion_delivery.invalidate();
+        if let Some(mmap) = self.mmap_sink.as_ref() {
+            match state {
+                gst::State::Playing => {
+                    if mmap.intake_fence.word() & MMAP_FENCE_MASK == MMAP_FENCE_CLOSED {
+                        let text = "alsa-mmap source requires completed NULL before replay";
+                        self.set_error(text);
+                        self.emit_event(EVT_ERROR, text);
+                        return -4;
+                    }
+                }
+                gst::State::Paused => rem2n10g_transition(&mmap.prime_gate, REM2N10G_PAUSED),
+                _ => self.cancel_mmap_source(),
+            }
+        }
         match self.playbin.set_state(state) {
             Ok(_) => {
+                if let Some(mmap) = self.mmap_sink.as_ref() {
+                    if state == gst::State::Playing {
+                        rem2n10g_transition(&mmap.prime_gate, REM2N10G_PLAYING);
+                    } else if state == gst::State::Null {
+                        mmap.intake_fence.cut(MMAP_FENCE_OPEN, false);
+                    }
+                    mmap.playback_intent
+                        .store(state == gst::State::Playing, Ordering::Release);
+                }
                 self.emit_event(EVT_STATE, &format!("{state:?}"));
                 0
             }
             Err(e) => {
+                // Fail closed if GStreamer rejects a requested Playing state.
+                self.cancel_mmap_source();
                 self.set_error(format!("set_state failed: {e}"));
                 self.emit_event(EVT_ERROR, &format!("set_state failed: {e}"));
                 -4
@@ -2944,7 +7594,33 @@ impl Engine {
         }
     }
 
-    fn emit_event(&self, evt: c_int, msg: &str) {
+    fn notification_attempt_id(&self) -> u64 {
+        self.fatal_attempt()
+            .map_or(0, |attempt| attempt.notification_id)
+    }
+
+    fn emit_event_with_provenance(
+        &self,
+        evt: c_int,
+        msg: &str,
+        provenance: c_int,
+        attempt_id: u64,
+    ) {
+        if let Some(cb) = self.event_cb_v2 {
+            let text = CString::new(msg).ok();
+            let pointer = text.as_ref()
+                .map_or(ptr::null(), |value| value.as_ptr());
+            cb(
+                evt,
+                pointer,
+                provenance,
+                attempt_id,
+                self.event_user_data,
+            );
+            return;
+        }
+
+        // Preserve the legacy callback contract for old consumers.
         if let Some(cb) = self.event_cb {
             if let Ok(cmsg) = CString::new(msg) {
                 cb(evt, cmsg.as_ptr(), self.event_user_data);
@@ -2954,24 +7630,304 @@ impl Engine {
         }
     }
 
-    fn drain_mmap_events(&mut self) {
-        let Some(events) = self.mmap_sink.as_ref().map(|ms| ms.events.clone()) else {
+    fn emit_event(&self, evt: c_int, msg: &str) {
+        self.emit_event_with_provenance(
+            evt,
+            msg,
+            FD02_NOTIFY_ORDINARY,
+            self.notification_attempt_id(),
+        );
+    }
+
+    fn mmap_writer_failed(&self) -> bool {
+        self.mmap_sink.as_ref().is_some_and(|sink| {
+            sink.events.lock()
+                .map(|state| state.failed)
+                .unwrap_or(true)
+        })
+    }
+
+    fn drain_mmap_events_for_activation(
+        &mut self,
+        require_live: bool,
+    ) {
+        let Some(events) = self.mmap_sink.as_ref()
+            .map(|sink| sink.events.clone())
+        else {
             return;
         };
-        let drained: Vec<(c_int, String)> = match events.lock() {
-            Ok(mut pending) => pending.drain(..).collect(),
+
+        let current = self.fatal_attempt();
+        let current_id = current.as_ref()
+            .map_or(0, |attempt| attempt.notification_id);
+
+        let (drained, unavailable) = match events.lock() {
+            Ok(mut state) => take_mmap_worker_notifications(
+                &mut state, current_id, require_live,
+            ),
+            Err(_) => (Vec::new(), require_live),
+        };
+
+        for (evt, text, provenance, attempt_id) in drained {
+            if evt == EVT_ERROR
+                && provenance != FD02_NOTIFY_HISTORICAL
+            {
+                self.set_error(text.clone());
+            }
+
+            self.emit_event_with_provenance(
+                evt, &text, provenance, attempt_id,
+            );
+        }
+
+        if unavailable {
+            if let Some(attempt) = current.as_ref() {
+                if attempt.veto_without_diagnostic() {
+                    let text =
+                        "alsa-mmap writer unavailable after terminal failure";
+
+                    self.set_error(text);
+                    self.emit_event_with_provenance(
+                        EVT_ERROR,
+                        text,
+                        FD02_NOTIFY_OUTPUT_UNAVAILABLE,
+                        current_id,
+                    );
+                }
+            }
+        }
+    }
+
+    fn drain_mmap_events(&mut self) {
+        let require_live =
+            self.media_active.load(Ordering::Acquire);
+
+        self.drain_mmap_events_for_activation(require_live);
+    }
+
+    fn fatal_attempt(&self) -> Option<Arc<FatalAttempt>> {
+        self.fatal_bus.lock().ok()?.current.clone()
+    }
+
+    fn ensure_fatal_attempt(&mut self) {
+        let diagnostics: Vec<String> = match self.fatal_bus.lock() {
+            Ok(mut state) => {
+                state.ensure_attempt();
+                state.inactive_errors.drain(..).collect()
+            }
             Err(_) => return,
         };
-        for (evt, msg) in drained {
-            if evt == EVT_ERROR {
-                self.set_error(msg.clone());
+
+        for text in diagnostics {
+            // Retained inactive diagnostics have no authority
+            // over the newly created attempt.
+            if self.event_cb_v2.is_none() {
+                self.set_error(text.clone());
             }
-            self.emit_event(evt, &msg);
+            self.emit_event_with_provenance(
+                EVT_ERROR, &text, FD02_NOTIFY_HISTORICAL, 0,
+            );
+        }
+    }
+
+    fn prepare_fd02_fresh_play(&mut self) -> c_int {
+        let diagnostics = match self.fatal_bus.lock() {
+            Ok(mut state) => {
+                if !state.needs_fresh_play() {
+                    return 0;
+                }
+
+                // Preserve errors from the failed activation before
+                // retiring it. First Play and ordinary Resume do
+                // not take this path.
+                let diagnostics = state.take_errors();
+                state.retire();
+                diagnostics
+            }
+            Err(_) => return -4,
+        };
+
+        self.media_active.store(false, Ordering::Release);
+        self.clear_fatal_terminal_stamps();
+
+        for text in diagnostics {
+            // These diagnostics belonged to the retired activation.
+            if self.event_cb_v2.is_none() {
+                self.set_error(text.clone());
+            }
+            self.emit_event_with_provenance(
+                EVT_ERROR, &text, FD02_NOTIFY_HISTORICAL, 0,
+            );
+        }
+
+        // A terminal attempt is not rearmed over the same live work.
+        // Use the existing Engine NULL transition, including mmap
+        // cancellation and fence reset, and verify completion.
+        let rc = self.set_state(gst::State::Null);
+
+        let rc = if rc == 0 {
+            self.checked_fatal_null()
+        } else {
+            rc
+        };
+
+        if rc != 0 {
+            if let Ok(mut state) = self.fatal_bus.lock() {
+                state.play_failed = true;
+            }
+            return rc;
+        }
+
+        self.ensure_fatal_attempt();
+        0
+    }
+
+    fn clear_fatal_terminal_stamps(&mut self) {
+        if let Ok(mut pending) = self.eos_stamps.lock() {
+            pending.clear();
+        }
+
+        if let Some(mmap) = self.mmap_sink.as_mut() {
+            mmap.aggregate = None;
+        }
+    }
+
+    fn retire_fatal_attempt(&mut self) {
+        if let Ok(mut state) = self.fatal_bus.lock() {
+            state.retire();
+        }
+
+        self.clear_fatal_terminal_stamps();
+    }
+
+    fn observe_fatal_errors(&mut self) {
+        let diagnostics = match self.fatal_bus.lock() {
+            Ok(mut state) => state.take_provenance_errors(),
+            Err(_) => return,
+        };
+
+        for (provenance, attempt_id, text) in diagnostics {
+            if provenance != FD02_NOTIFY_HISTORICAL
+                || self.event_cb_v2.is_none()
+            {
+                self.set_error(text.clone());
+            }
+            self.emit_event_with_provenance(
+                EVT_ERROR, &text, provenance, attempt_id,
+            );
+        }
+    }
+
+    fn checked_fatal_null(&mut self) -> c_int {
+        let result = self.playbin.set_state(gst::State::Null);
+
+        if result.is_err()
+            || self.playbin.state(gst::ClockTime::from_mseconds(500)).1
+                != gst::State::Null
+        {
+            let text = "GStreamer NULL transition failed before activation change";
+            self.set_error(text);
+            self.emit_event(EVT_ERROR, text);
+            return -4;
+        }
+
+        FatalBusState::confirm_null_producers(
+            &self.fatal_bus,
+        );
+
+        0
+    }
+
+    fn emit_committed_completion(
+        &self,
+        media: u64,
+        attempt_id: u64,
+    ) {
+        self.emit_event_with_provenance(
+            EVT_EOS,
+            &format!("eos:epoch:{media}"),
+            FD02_NOTIFY_COMMITTED,
+            attempt_id,
+        );
+    }
+
+    fn current_completion_receipt(&self) -> u64 {
+        let Some(receipt) = self.completion_delivery.receipt.as_ref() else { return 0; };
+        let media = self.media_epoch.load(Ordering::Acquire);
+        let sink = self.mmap_sink.as_ref().map(|mmap| (
+            &mmap.intake_fence, mmap.prime_gate.load(Ordering::Acquire),
+        ));
+        receipt.current_id(media, sink)
+    }
+
+    fn claim_completion_effect(&mut self, id: u64, effect: u32) -> bool {
+        let Some(receipt) = self.completion_delivery.receipt.as_mut() else { return false; };
+        let media = self.media_epoch.load(Ordering::Acquire);
+        let sink = self.mmap_sink.as_ref().map(|mmap| (
+            &mmap.intake_fence, mmap.prime_gate.load(Ordering::Acquire),
+        ));
+        receipt.claim(id, media, sink, effect)
+    }
+
+    fn dispatch_mmap_result(&mut self) {
+        let Some(mmap) = self.mmap_sink.as_ref() else { return; };
+        let media = self.media_epoch.load(Ordering::Acquire);
+        let play = mmap.prime_gate.load(Ordering::Acquire);
+        let word = mmap.intake_fence.word();
+        if !self.media_active.load(Ordering::Acquire)
+            || !rem2n10k_may_drain_eos(media, media, play)
+            || mmap.aggregate != Some((media, word))
+        {
+            return;
+        }
+        let stamp = mmap.intake_fence.completion_stamp(word)
+            .or_else(|| mmap.intake_fence.receipt(word).map(|eos| (eos, 0)));
+        let Some((eos, revision)) = stamp else { return; };
+        let Some(result) = mmap.intake_fence.take_result(media, word, play) else { return; };
+        match result.outcome {
+            Ok(frames) => {
+                let Some(attempt) = self.fatal_attempt() else { return; };
+
+                let committed = attempt.try_commit(|| {
+                    if !self.media_active.load(Ordering::Acquire)
+                        || self.media_epoch.load(Ordering::Acquire) != media
+                        || mmap.prime_gate.load(Ordering::Acquire) != play
+                        || mmap.aggregate != Some((media, word))
+                        || self.completion_delivery.last_id == u64::MAX
+                        || !mmap.intake_fence.claim_success(word, eos, revision)
+                    {
+                        return false;
+                    }
+
+                    let owner = CompletionMmapOwner {
+                        fence: Arc::clone(&mmap.intake_fence),
+                        word, play, eos, revision,
+                    };
+
+                    self.completion_delivery.publish(media, Some(owner));
+                    mmap.playback_intent.store(false, Ordering::Release);
+                    self.media_active.store(false, Ordering::Release);
+                    true
+                });
+
+                if committed {
+                    eprintln!("[pi6-2] writer-claim media={media} ns={} frames={frames}", result.completed_ns);
+                    self.emit_committed_completion(
+                        media, attempt.notification_id,
+                    );
+                }
+            }
+            Err(rc) => {
+                let text = format!("alsa-mmap natural completion incomplete: {}", format_errno(rc.saturating_neg()));
+                self.set_error(text.clone());
+                self.emit_event(EVT_ERROR, &text);
+            }
         }
     }
 
     fn pump_events(&mut self) -> c_int {
         self.drain_mmap_events();
+        self.observe_fatal_errors();
         let Some(bus) = self.playbin.bus() else {
             return 0;
         };
@@ -2981,16 +7937,78 @@ impl Engine {
             count += 1;
             match msg.view() {
                 gst::MessageView::Eos(..) => {
-                    self.emit_event(EVT_EOS, "eos");
+                    let stamped = self.eos_stamps.lock().ok().and_then(|mut pending| {
+                        let index = pending.iter().position(|(posted, _, _)| {
+                            posted.as_ptr() == msg.as_ptr()
+                        })?;
+                        pending.remove(index)
+                    });
+
+                    if let Some((_posted, epoch, attempt)) = stamped {
+                        if !self.fatal_attempt().is_some_and(|current| {
+                            Arc::ptr_eq(&current, &attempt)
+                        }) {
+                            continue;
+                        }
+                        // Drop late EOS after a URI change/stop, even if it
+                        // was already posted before the new track began.
+                        if eos_epoch_current(epoch, self.media_epoch.load(Ordering::Acquire))
+                            && self.media_active.load(Ordering::Acquire)
+                        {
+                            if self.output_driver_is_mmap() {
+                                if let Some(mmap) = self.mmap_sink.as_mut() {
+                                    let word = mmap.intake_fence.word();
+                                    if mmap.intake_fence.receipt(word) == Some(msg.seqnum()) {
+                                        mmap.aggregate = Some((epoch, word));
+                                    } else {
+                                        eprintln!("[pi6-2] aggregate EOS ownership unresolved media={epoch} word={word}");
+                                    }
+                                }
+                            } else {
+                                let committed = attempt.try_commit(|| {
+                                    if !self.media_active.load(Ordering::Acquire)
+                                        || self.media_epoch.load(Ordering::Acquire) != epoch
+                                        || self.completion_delivery.last_id == u64::MAX
+                                    {
+                                        return false;
+                                    }
+
+                                    self.completion_delivery.publish(epoch, None);
+                                    self.media_active.store(false, Ordering::Release);
+                                    true
+                                });
+
+                                if committed {
+                                    self.emit_committed_completion(
+                                        epoch, attempt.notification_id,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 gst::MessageView::Error(err) => {
+                    // This branch is a coverage-failure diagnostic, not
+                    // evidence of publication-time producer ownership.
                     let text = format!(
                         "{} ({:?})",
                         err.error(),
                         err.debug().unwrap_or_else(|| "no-debug".into())
                     );
-                    self.set_error(text.clone());
-                    self.emit_event(EVT_ERROR, &text);
+
+                    eprintln!("[fd02] UNINTERCEPTED_BUS_ERROR: {text}");
+
+                    let deliver = if let Some(attempt) = self.fatal_attempt() {
+                        attempt.publish_unresolved(text.clone())
+                    } else {
+                        self.set_error(text.clone());
+                        self.emit_event(EVT_ERROR, &text);
+                        false
+                    };
+
+                    if deliver {
+                        self.observe_fatal_errors();
+                    }
                 }
                 gst::MessageView::StateChanged(sc) => {
                     // Keep only playbin state-change noise.
@@ -3057,6 +8075,8 @@ impl Engine {
                 break;
             }
         }
+        self.dispatch_mmap_result();
+        self.observe_fatal_errors();
         self.fmt_probe_tick = self.fmt_probe_tick.wrapping_add(1);
         if self.fmt_probe_tick % 10 == 0 {
             let (rate, depth) = self.query_output_format();
@@ -3073,6 +8093,35 @@ impl Engine {
             ms.stop.store(true, Ordering::Relaxed);
             if let Some(t) = ms.thread.take() {
                 let _ = t.join();
+            }
+
+            // A retired sink cannot authenticate the new output.
+            // Preserve diagnostics even when its queue is destroyed.
+            let drained = match ms.events.lock() {
+                Ok(mut state) => state.pending.drain(..)
+                    .collect::<Vec<_>>(),
+                Err(_) => Vec::new(),
+            };
+
+            for (evt, text, origin) in drained {
+                if evt == EVT_ERROR {
+                    let id = origin.map_or(
+                        0, |origin| origin.attempt_id,
+                    );
+
+                    eprintln!(
+                        "[fd02] retired mmap worker diagnostic attempt={id}: {text}"
+                    );
+
+                    if self.event_cb_v2.is_some() {
+                        self.emit_event_with_provenance(
+                            EVT_ERROR,
+                            &text,
+                            FD02_NOTIFY_HISTORICAL,
+                            id,
+                        );
+                    }
+                }
             }
         }
     }
@@ -3103,8 +8152,6 @@ impl Engine {
         } else {
             8u32
         };
-        let queue_time_ns =
-            (u64::try_from(target_buffer_us.max(period_us * 2)).unwrap_or(20_000)) * 1_000;
         let accum_capacity_bytes = frames_for_duration_us(
             target_buffer_us.max(period_us * 2),
             ALSA_MMAP_ACCUM_RATE_BUDGET_HZ,
@@ -3138,7 +8185,10 @@ impl Engine {
         // Keep bounded headroom so short ALSA hiccups do not stall upstream
         // spectrum/filter production immediately.
         appsink.set_property("max-buffers", queue_buffers);
-        appsink.set_property("max-time", queue_time_ns);
+        // Keep the buffer-count bound authoritative: appsink time
+        // accounting can remain above its limit after a flushing seek
+        // even when the queue contains no buffers or bytes.
+        appsink.set_property("max-time", 0u64);
         appsink.set_property("drop", false);
         appsink.set_property("wait-on-eos", false);
 
@@ -3179,13 +8229,24 @@ impl Engine {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
-        let events: ThreadEventQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let playback_intent = Arc::new(AtomicBool::new(false));
+        let playback_intent_clone = playback_intent.clone();
+        let prime_gate = Arc::new(AtomicU64::new(REM2N10G_STOP));
+        let prime_gate_clone = prime_gate.clone();
+        let intake = MmapOrderedIntake::new(&appsink)?;
+        let intake_fence = intake.fence.clone();
+
+        let media_epoch_clone = self.media_epoch.clone();
+        let fatal_bus_clone = self.fatal_bus.clone();
+        let events: ThreadEventQueue =
+            Arc::new(Mutex::new(MmapThreadEvents::default()));
         let events_clone = events.clone();
         let diagnostics: MmapThreadDiagnosticsHandle =
             Arc::new(Mutex::new(MmapThreadDiagnostics::default()));
         let diagnostics_clone = diagnostics.clone();
         let appsink_clone = appsink.clone();
         let dev_clone = dev.clone();
+        let fd04_delivery = Fd04Delivery::global();
 
         let t = thread::spawn(move || {
             // Allocate the decoded PCM window before `mlockall(MCL_CURRENT)` so
@@ -3203,8 +8264,14 @@ impl Engine {
                 accum,
                 audio_format,
                 stop_clone,
+                playback_intent_clone,
+                prime_gate_clone,
+                intake,
+                media_epoch_clone,
+                fatal_bus_clone,
                 events_clone,
                 diagnostics_clone.clone(),
+                fd04_delivery,
             );
             update_mmap_thread_diagnostics(&diagnostics_clone, |state| {
                 state.running = false;
@@ -3215,6 +8282,10 @@ impl Engine {
             sink_element,
             MmapSink {
                 stop,
+                playback_intent,
+                prime_gate,
+                intake_fence,
+                aggregate: None,
                 events,
                 diagnostics,
                 thread: Some(t),
@@ -3230,11 +8301,20 @@ impl Engine {
         latency_us: i32,
         exclusive: bool,
     ) -> c_int {
+        self.completion_delivery.invalidate();
         let cur_state = self.playbin.state(gst::ClockTime::from_mseconds(50)).1;
-        let _ = self.playbin.set_state(gst::State::Null);
+        let was_active = self.media_active.swap(false, Ordering::AcqRel);
+        self.retire_fatal_attempt();
+        self.cancel_mmap_source();
+
+        let null_rc = self.checked_fatal_null();
+        if null_rc != 0 {
+            return null_rc;
+        }
         // Stop any running mmap writer thread *after* set_state(Null) so the
         // appsink sees EOS and pull-sample unblocks cleanly.
         self.stop_mmap_sink();
+        self.ensure_fatal_attempt();
 
         let driver_norm = normalized_driver_label(driver);
         self.spectrum_enabled = true;
@@ -3491,14 +8571,24 @@ impl Engine {
         );
 
         // Restore runtime state.
-        let target = if cur_state == gst::State::Playing {
+        let target = if was_active && cur_state == gst::State::Playing {
             gst::State::Playing
-        } else if cur_state == gst::State::Paused {
+        } else if was_active && cur_state == gst::State::Paused {
             gst::State::Paused
         } else {
             gst::State::Null
         };
-        self.set_state(target)
+
+        self.media_active.store(
+            was_active && target != gst::State::Null,
+            Ordering::Release,
+        );
+
+        let rc = self.set_state(target);
+        if rc != 0 {
+            self.media_active.store(false, Ordering::Release);
+        }
+        rc
     }
 
     fn set_output(&mut self, driver: &str, device: Option<&str>) -> c_int {
@@ -5137,6 +10227,8 @@ pub extern "C" fn rac_free(ptr: *mut Engine) {
     // SAFETY: Pointer was allocated by Box::into_raw in rac_new.
     unsafe {
         let mut boxed = Box::from_raw(ptr);
+        boxed.retire_fatal_attempt();
+        boxed.cancel_mmap_source();
         let _ = boxed.playbin.set_state(gst::State::Null);
         boxed.stop_mmap_sink();
     }
@@ -5163,7 +10255,23 @@ pub extern "C" fn rac_set_uri(ptr: *mut Engine, uri: *const c_char) -> c_int {
         }
     };
 
+    // Retire publication ownership before changing the active source.
+    engine.retire_fatal_attempt();
+    // Invalidate EOS from the outgoing media before changing the playbin.
+    engine.media_active.store(false, Ordering::Release);
+    engine.media_epoch.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut pending) = engine.eos_stamps.lock() {
+        pending.clear();
+    }
+
     if engine.output_driver_is_mmap() {
+        // URI replacement must not restore outgoing playback
+        // while the mmap output is rebuilt. Transition through
+        // the Engine wrapper so playback_intent is cleared.
+        let transition_rc = engine.set_state(gst::State::Null);
+        if transition_rc != 0 {
+            return transition_rc;
+        }
         let driver = engine.output_driver.clone();
         let device = engine.output_device.clone();
         let buffer_us = engine.output_buffer_us;
@@ -5180,10 +10288,18 @@ pub extern "C" fn rac_set_uri(ptr: *mut Engine, uri: *const c_char) -> c_int {
             );
             return rc;
         }
-        let _ = engine.playbin.set_state(gst::State::Null);
+        let null_rc = engine.checked_fatal_null();
+        if null_rc != 0 {
+            return null_rc;
+        }
     } else {
-        let _ = engine.playbin.set_state(gst::State::Null);
+        let null_rc = engine.checked_fatal_null();
+        if null_rc != 0 {
+            return null_rc;
+        }
     }
+
+    engine.ensure_fatal_attempt();
     engine.reset_spectrum_timeline();
     engine.playbin.set_property("uri", s);
     engine.uri = s.to_string();
@@ -5199,8 +10315,29 @@ pub extern "C" fn rac_set_uri(ptr: *mut Engine, uri: *const c_char) -> c_int {
         // A failure here means the audio-filter (including the spectrum element)
         // will not be attached when the pipeline transitions to Playing.  Emit an
         // error event so the Python layer can detect the stall and recover.
-        engine.set_error(format!("audio-filter sync failed after set_uri: {err}"));
-        engine.emit_event(EVT_ERROR, &format!("audio-filter sync failed after set_uri: {err}"));
+        let diagnostic = format!("audio-filter sync failed after set_uri: {err}");
+
+        // Initialization failed. Neither a later Play nor a terminal
+        // message may certify this unsuccessfully installed URI.
+        if let Some(attempt) = engine.fatal_attempt() {
+            let _ = attempt.veto_without_diagnostic();
+        }
+
+        engine.media_active.store(false, Ordering::Release);
+        engine.clear_fatal_terminal_stamps();
+
+        // rac_play already rejects an empty Engine URI. A successful
+        // subsequent rac_set_uri installs a new independent attempt.
+        engine.uri.clear();
+
+        engine.set_error(diagnostic.clone());
+        engine.emit_event_with_provenance(
+            EVT_ERROR,
+            &diagnostic,
+            FD02_NOTIFY_INITIALIZATION,
+            engine.notification_attempt_id(),
+        );
+        return -5;
     }
     0
 }
@@ -5215,7 +10352,31 @@ pub extern "C" fn rac_play(ptr: *mut Engine) -> c_int {
         engine.emit_event(EVT_ERROR, "rac_play: empty uri");
         return -2;
     }
+    let prepare_rc = engine.prepare_fd02_fresh_play();
+
+    if prepare_rc != 0 {
+        return prepare_rc;
+    }
+
+    engine.ensure_fatal_attempt();
+
+    if engine.mmap_writer_failed() {
+        engine.drain_mmap_events_for_activation(true);
+        engine.media_active.store(false, Ordering::Release);
+        engine.set_error("alsa-mmap writer unavailable");
+        return -4;
+    }
+
+    engine.media_active.store(true, Ordering::Release);
     let rc = engine.set_state(gst::State::Playing);
+
+    if let Ok(mut state) = engine.fatal_bus.lock() {
+        state.play_failed = rc != 0;
+    }
+
+    if rc != 0 {
+        engine.media_active.store(false, Ordering::Release);
+    }
     if rc == 0 && (engine.playback_rate - 1.0).abs() > f64::EPSILON {
         let _ = engine.apply_playback_rate();
     }
@@ -5240,6 +10401,12 @@ pub extern "C" fn rac_stop(ptr: *mut Engine) -> c_int {
     let Some(engine) = as_mut_engine(ptr) else {
         return -1;
     };
+    engine.retire_fatal_attempt();
+    engine.media_active.store(false, Ordering::Release);
+    engine.media_epoch.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut pending) = engine.eos_stamps.lock() {
+        pending.clear();
+    }
     engine.reset_spectrum_timeline();
     let rc = engine.set_state(gst::State::Null);
     rc
@@ -5255,13 +10422,68 @@ pub extern "C" fn rac_seek(ptr: *mut Engine, pos_s: c_double) -> c_int {
     } else {
         0.0
     };
-    let rc = engine.playbin.seek_simple(
-        // Keep FLUSH for responsiveness/stability across sinks; UI side handles
-        // brief position rebound after flush-seek.
+    let seek = gst::event::Seek::new(
+        1.0,
         gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
-        gst::ClockTime::from_nseconds((clamped * 1_000_000_000.0) as u64),
+        gst::SeekType::Set,
+        gst::ClockTime::from_nseconds(
+            (clamped * 1_000_000_000.0) as u64,
+        ),
+        gst::SeekType::None,
+        gst::ClockTime::NONE,
     );
+    let requested_seqnum = seek.seqnum();
+
+    let (previous_attempt, mmap_before_seek) = match engine.fatal_bus.lock() {
+        Ok(mut state) => {
+            let mmap_before_seek = engine.mmap_sink.as_ref().map(|mmap| {
+                let fence = mmap.intake_fence.clone();
+                let word = fence.word();
+                (fence, word)
+            });
+
+            let previous = state.begin_seek();
+            state.tentative_eos_seqnum = Some(requested_seqnum);
+            (previous, mmap_before_seek)
+        }
+        Err(_) => return -4,
+    };
+
+    // Preserve the existing mmap fence as an additional authority.
+    // The seek event's own seqnum identifies its resulting segment.
+    let rc = if engine.playbin.send_event(seek) {
+        Ok(())
+    } else {
+        Err(())
+    };
+    if let Ok(mut state) = engine.fatal_bus.lock() {
+        let attempted = state.current.clone();
+
+        if rc.is_ok() {
+            if let Some((fence, word)) = mmap_before_seek.as_ref() {
+                fence.retire_seek_generation(*word);
+            }
+        }
+
+        state.finish_seek(previous_attempt, rc.is_ok());
+
+        if let (Some(current), Some(attempted)) =
+            (state.current.as_ref(), attempted.as_ref())
+        {
+            if let Ok(mut pending) = engine.eos_stamps.lock() {
+                reconcile_fd02_seek_stamps(
+                    &mut pending, current, attempted, rc.is_ok(),
+                );
+            }
+        }
+    }
+
     if rc.is_ok() {
+        if let Some(mmap) = engine.mmap_sink.as_mut() {
+            mmap.aggregate = None;
+        }
+
+        engine.completion_delivery.invalidate();
         engine.reset_spectrum_timeline();
         0
     } else {
@@ -5304,6 +10526,185 @@ pub extern "C" fn rac_get_position(ptr: *const Engine, pos_out: *mut c_double) -
         *pos_out = pos;
     }
     0
+}
+
+const RAC_POSITION_INVALID_ARGUMENT: c_int = -1;
+const RAC_POSITION_OK: c_int = 0;
+const RAC_POSITION_UNAVAILABLE: c_int = 1;
+const RAC_POSITION_QUERY_FAILED: c_int = 2;
+const RAC_POSITION_STALE_EPOCH: c_int = 3;
+const RAC_POSITION_EPOCH_CHANGED: c_int = 4;
+
+fn sample_checked_position(
+    media_epoch: &AtomicU64,
+    expected_epoch: u64,
+    pos_out: &mut MaybeUninit<c_double>,
+    epoch_out: &mut MaybeUninit<u64>,
+    run_query: impl FnOnce(&mut gst::query::Position<gst::Query>) -> bool,
+) -> c_int {
+    let epoch = media_epoch.load(Ordering::Acquire);
+    if epoch != expected_epoch {
+        return RAC_POSITION_STALE_EPOCH;
+    }
+
+    let mut query = gst::query::Position::new(gst::Format::Time);
+    let position_ns = if run_query(&mut query) && query.format() == gst::Format::Time {
+        Some(query.result().value())
+    } else {
+        None
+    };
+
+    if media_epoch.load(Ordering::Acquire) != epoch {
+        return RAC_POSITION_EPOCH_CHANGED;
+    }
+
+    let position_ns = match position_ns {
+        Some(-1) => return RAC_POSITION_UNAVAILABLE,
+        Some(ns) if ns >= 0 => ns,
+        _ => return RAC_POSITION_QUERY_FAILED,
+    };
+
+    pos_out.write((position_ns as f64) / 1_000_000_000.0);
+    epoch_out.write(epoch);
+    RAC_POSITION_OK
+}
+
+/// Query a position for a caller-owned media epoch.
+/// Both outputs are written only on `RAC_POSITION_OK`.
+///
+/// # Safety
+/// A non-null `ptr` must be a live handle returned by `rac_new`. The caller
+/// must serialize this call with all other calls on that handle, including
+/// `rac_free`, and must not call it from a synchronous callback on the handle.
+/// Non-null output pointers must be aligned and writable, with storage
+/// disjoint from each other and from the engine. Outputs may be uninitialized.
+#[no_mangle]
+pub unsafe extern "C" fn rac_get_position_checked(
+    ptr: *const Engine,
+    expected_epoch: u64,
+    pos_out: *mut c_double,
+    epoch_out: *mut u64,
+) -> c_int {
+    if ptr.is_null() || expected_epoch == 0 || pos_out.is_null() || epoch_out.is_null() {
+        return RAC_POSITION_INVALID_ARGUMENT;
+    }
+
+    // SAFETY: The caller supplies a live, serialized handle and distinct
+    // writable outputs. MaybeUninit permits output storage without a value.
+    unsafe {
+        let engine = &*ptr;
+        sample_checked_position(
+            &engine.media_epoch,
+            expected_epoch,
+            &mut *pos_out.cast::<MaybeUninit<c_double>>(),
+            &mut *epoch_out.cast::<MaybeUninit<u64>>(),
+            |query| engine.playbin.query(query.query_mut()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod checked_position_tests {
+    use super::*;
+
+    const INITIAL_POSITION: c_double = -99.0;
+    const INITIAL_EPOCH: u64 = 99;
+
+    fn sample(
+        media_epoch: &AtomicU64,
+        expected_epoch: u64,
+        run_query: impl FnOnce(&mut gst::query::Position<gst::Query>) -> bool,
+    ) -> (c_int, c_double, u64) {
+        gst::init().expect("initialize GStreamer for position query tests");
+        let mut position = MaybeUninit::new(INITIAL_POSITION);
+        let mut epoch = MaybeUninit::new(INITIAL_EPOCH);
+        let status = sample_checked_position(
+            media_epoch,
+            expected_epoch,
+            &mut position,
+            &mut epoch,
+            run_query,
+        );
+
+        // SAFETY: Both outputs were initialized before the call.
+        unsafe { (status, position.assume_init(), epoch.assume_init()) }
+    }
+
+    fn assert_no_sample(result: (c_int, c_double, u64), expected_status: c_int) {
+        assert_eq!(result, (expected_status, INITIAL_POSITION, INITIAL_EPOCH));
+    }
+
+    #[test]
+    fn checked_position_preserves_zero_and_converts_positive_time() {
+        let epoch = AtomicU64::new(7);
+        for (nanoseconds, seconds) in [(0, 0.0), (1_250_000_000, 1.25)] {
+            let result = sample(&epoch, 7, |query| {
+                query.set(gst::ClockTime::from_nseconds(nanoseconds));
+                true
+            });
+            assert_eq!(result, (RAC_POSITION_OK, seconds, 7));
+        }
+    }
+
+    #[test]
+    fn checked_position_distinguishes_undefined_time_and_failed_query() {
+        let epoch = AtomicU64::new(7);
+        assert_no_sample(sample(&epoch, 7, |_| true), RAC_POSITION_UNAVAILABLE);
+
+        let rejected = sample(&epoch, 7, |query| {
+            query.set(gst::ClockTime::ZERO);
+            false
+        });
+        assert_no_sample(rejected, RAC_POSITION_QUERY_FAILED);
+    }
+
+    #[test]
+    fn checked_position_rejects_wrong_format_and_malformed_time() {
+        let epoch = AtomicU64::new(7);
+        let wrong_format = sample(&epoch, 7, |query| {
+            *query = gst::query::Position::new(gst::Format::Bytes);
+            true
+        });
+        assert_no_sample(wrong_format, RAC_POSITION_QUERY_FAILED);
+
+        let malformed_time = sample(&epoch, 7, |query| {
+            // This value round-trips through GStreamer's signed field as -2.
+            query.set(gst::ClockTime::from_nseconds(u64::MAX - 1));
+            true
+        });
+        assert_no_sample(malformed_time, RAC_POSITION_QUERY_FAILED);
+    }
+
+    #[test]
+    fn checked_position_skips_query_for_mismatched_epoch() {
+        let epoch = AtomicU64::new(8);
+        let result = sample(&epoch, 7, |_| panic!("stale epoch reached query"));
+        assert_no_sample(result, RAC_POSITION_STALE_EPOCH);
+    }
+
+    #[test]
+    fn checked_position_discards_any_result_if_epoch_changes_during_query() {
+        for answered in [true, false] {
+            let epoch = AtomicU64::new(7);
+            let result = sample(&epoch, 7, |query| {
+                query.set(gst::ClockTime::ZERO);
+                epoch.fetch_add(1, Ordering::AcqRel);
+                answered
+            });
+            assert_no_sample(result, RAC_POSITION_EPOCH_CHANGED);
+        }
+    }
+
+    #[test]
+    fn checked_position_ffi_rejects_null_engine_and_preserves_outputs() {
+        let mut position = INITIAL_POSITION;
+        let mut epoch = INITIAL_EPOCH;
+        // SAFETY: A null engine is rejected before any pointer is dereferenced.
+        let status = unsafe {
+            rac_get_position_checked(ptr::null(), 7, &mut position, &mut epoch)
+        };
+        assert_no_sample((status, position, epoch), RAC_POSITION_INVALID_ARGUMENT);
+    }
 }
 
 #[no_mangle]
@@ -5450,9 +10851,64 @@ pub extern "C" fn rac_set_event_callback(
     let Some(engine) = as_mut_engine(ptr) else {
         return -1;
     };
+    engine.event_cb_v2 = None;
     engine.event_cb = cb;
     engine.event_user_data = user_data;
     0
+}
+
+#[no_mangle]
+pub extern "C" fn rac_set_event_callback_v2(
+    ptr: *mut Engine,
+    cb: Option<EventCallbackV2>,
+    user_data: *mut c_void,
+) -> c_int {
+    let Some(engine) = as_mut_engine(ptr) else {
+        return -1;
+    };
+
+    engine.event_cb = None;
+    engine.event_cb_v2 = cb;
+    engine.event_user_data = user_data;
+
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn rac_get_notification_attempt(
+    ptr: *mut Engine,
+) -> u64 {
+    let Some(engine) = as_mut_engine(ptr) else {
+        return 0;
+    };
+
+    engine.notification_attempt_id()
+}
+
+
+/// Return the current native media epoch without changing any existing C ABI.
+/// A missing symbol in an older shared library causes Python to fail closed.
+#[no_mangle]
+pub extern "C" fn rac_get_media_epoch(ptr: *mut Engine) -> u64 {
+    let Some(engine) = as_mut_engine(ptr) else {
+        return 0;
+    };
+    engine.media_epoch.load(Ordering::Acquire)
+}
+
+/// Opaque identity of the latest still-owned completion, or zero. The client
+/// must serialize this query with Engine calls and query outside event callbacks.
+#[no_mangle]
+pub extern "C" fn rac_get_completion_receipt(ptr: *const Engine) -> u64 {
+    as_engine(ptr).map_or(0, Engine::current_completion_receipt)
+}
+
+/// Grant one of eight application effect slots on this Engine's receipt.
+/// The caller owns Engine serialization and must call outside an Engine callback.
+#[no_mangle]
+pub extern "C" fn rac_claim_completion_effect(ptr: *mut Engine, id: u64, effect: u32) -> c_int {
+    let Some(engine) = as_mut_engine(ptr) else { return 0; };
+    if engine.claim_completion_effect(id, effect) { 1 } else { 0 }
 }
 
 #[no_mangle]
@@ -6222,6 +11678,19 @@ pub extern "C" fn rac_list_devices(ptr: *mut Engine, driver: *const c_char) -> *
     }
 }
 
+/// Read the server clock settings without borrowing or using an Engine.
+#[no_mangle]
+pub extern "C" fn rac_get_pipewire_clock_metadata() -> *mut c_char {
+    let Ok((force_rate, allowed, _, _)) = Engine::pipewire_read_settings_metadata() else {
+        return ptr::null_mut();
+    };
+    let force_rate = force_rate.map_or_else(|| "null".into(), |rate| rate.to_string());
+    let json = format!(
+        "{{\"force_rate\":{},\"allowed_rates_raw\":\"{}\"}}", force_rate, json_escape(&allowed),
+    );
+    CString::new(json).map_or(ptr::null_mut(), CString::into_raw)
+}
+
 #[no_mangle]
 pub extern "C" fn rac_get_runtime_snapshot(ptr: *const Engine) -> *mut c_char {
     let Some(engine) = as_engine(ptr) else {
@@ -6230,7 +11699,7 @@ pub extern "C" fn rac_get_runtime_snapshot(ptr: *const Engine) -> *mut c_char {
     let (session_rate, session_depth) = engine.query_output_format();
     let (hw_rate, hw_depth) = read_running_alsa_hw_params();
     let (pw_force_rate, pw_allowed_raw, pw_quantum, pw_rate) =
-        Engine::pipewire_read_settings_metadata().unwrap_or((0, String::new(), 0, 0));
+        Engine::pipewire_read_settings_metadata().unwrap_or((None, String::new(), 0, 0));
     let mut pw_latency_ms = Engine::pipewire_query_app_node_latency_ms().unwrap_or(-1.0);
     if pw_latency_ms < 0.0 && pw_quantum > 0 && pw_rate > 0 {
         pw_latency_ms = (pw_quantum as f64 / pw_rate as f64) * 1000.0;
@@ -6242,7 +11711,7 @@ pub extern "C" fn rac_get_runtime_snapshot(ptr: *const Engine) -> *mut c_char {
 
     let mut s = String::from("{");
     s.push_str("\"pipewire\":{");
-    s.push_str(&format!("\"force_rate\":{},", pw_force_rate.max(0)));
+    s.push_str(&format!("\"force_rate\":{},", pw_force_rate.unwrap_or(0)));
     s.push_str(&format!(
         "\"quantum\":{},\"rate\":{},",
         pw_quantum.max(0),
@@ -6427,6 +11896,7 @@ mod tests {
             primed_frames: 1440,
             started: true,
             start_fail_count: 2,
+            startup_silence_sent: true,
             format_label: "S32_LE",
         };
 
@@ -6766,4 +12236,1403 @@ Playback:
         );
     }
 
+}
+
+#[cfg(test)]
+mod pi6_1_tests {
+    use super::*;
+
+    fn running() -> AlsaMmapCtx {
+        AlsaMmapCtx {
+            pcm: AlsaHandle(ptr::null_mut()), period_frames: 8, buffer_frames: 32,
+            frame_bytes: 4, rate: 48_000, primed_frames: 24, started: true,
+            start_fail_count: 0, startup_silence_sent: true, format_label: "S16_LE",
+        }
+    }
+
+    fn script(markers: &[u8], steps: &[(usize, MmapChunk)], commands: &[(MmapOp, i32)])
+        -> (MmapWriteReport, Vec<u8>)
+    {
+        let mut steps = steps.iter().copied();
+        let mut commands = commands.iter().copied();
+        let mut accepted = Vec::new();
+        let out = running().mmap_write_loop(
+            markers.len(), &|| false,
+            |at, left| {
+                let (expected, chunk) = steps.next().unwrap();
+                assert_eq!((at, left), (expected, markers.len() - expected));
+                if let MmapChunk::Commit(offered, n) = chunk {
+                    if n > 0 && n as usize <= offered && offered <= left {
+                        accepted.extend_from_slice(&markers[at..at + n as usize]);
+                    }
+                }
+                chunk
+            },
+            |op| {
+                let (expected, rc) = commands.next().unwrap();
+                assert_eq!(op, expected);
+                rc
+            },
+        );
+        assert!(steps.next().is_none() && commands.next().is_none());
+        (out, accepted)
+    }
+
+    #[test]
+    fn full_and_short_commits_keep_marker_order() {
+        use MmapChunk::Commit;
+        let markers = [11, 23, 37, 54, 79];
+        for steps in [&[(0, Commit(5, 5))][..], &[(0, Commit(5, 2)), (2, Commit(3, 3))][..]] {
+            let (out, accepted) = script(&markers, steps, &[]);
+            assert_eq!((out.status, out.progress.accepted), (Ok(()), 5));
+            assert_eq!(accepted, markers);
+        }
+    }
+
+    #[test]
+    fn earlier_commit_is_consumed_and_only_suffix_is_retried() {
+        use MmapChunk::Commit;
+        let markers = [11, 23, 37, 54, 79];
+        let error = -libc::EIO;
+        let (first, mut accepted) = script(&markers, &[(0, Commit(5, 2)), (2, Commit(3, error.into()))],
+            &[(MmapOp::Recover(error), error)]);
+        let mut window = AudioByteWindow::with_capacity(5);
+        window.append(&markers);
+        let mut music = MmapMusicProgress { received: 5, ..MmapMusicProgress::default() };
+        assert_eq!(music.account(first, &mut window, None, 1), Err(error));
+        assert_eq!(window.peek_prefix(3), Some(&markers[2..]));
+        let (last, rest) = script(window.peek_prefix(3).unwrap(), &[(0, Commit(3, 3))], &[]);
+        accepted.extend(rest);
+        assert_eq!(music.account(last, &mut window, None, 1), Ok(()));
+        assert_eq!((accepted, music.submitted, window.len()), (markers.to_vec(), 5, 0));
+    }
+
+    #[test]
+    fn zero_and_impossible_commits_never_move_source() {
+        use MmapChunk::Commit;
+        let (out, bytes) = script(&[1, 5, 8], &[(0, Commit(3, 0)), (0, Commit(3, 4))],
+            &[(MmapOp::Wait, 1)]);
+        assert_eq!((out.status, out.progress.accepted), (Err(-libc::EPROTO), 0));
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn zero_progress_stops_at_the_injected_deadline() {
+        let now = Cell::new(Duration::ZERO);
+        let out = running().mmap_write_loop_with_clock(3, &|| false,
+            |at, left| { assert_eq!((at, left), (0, 3)); MmapChunk::Commit(3, 0) },
+            |op| { assert_eq!(op, MmapOp::Wait); now.set(Duration::from_secs(1)); 1 },
+            || now.get());
+        assert_eq!((out.status, out.progress.accepted), (Err(-libc::ETIMEDOUT), 0));
+    }
+
+    #[test]
+    fn cancellation_before_and_after_positive_commit() {
+        for early in [true, false] {
+            let cancelled = Cell::new(early);
+            let out = running().mmap_write_loop(4, &|| cancelled.get(),
+                |at, left| {
+                    assert!(!early && (at, left) == (0, 4));
+                    cancelled.set(true);
+                    MmapChunk::Commit(4, 2)
+                },
+                |_| panic!("no recovery after cancellation"));
+            assert_eq!((out.status, out.progress.accepted),
+                (Err(-libc::ECANCELED), if early { 0 } else { 2 }));
+        }
+    }
+
+    #[test]
+    fn recovery_tracks_destructive_prefix_but_keeps_successful_resume() {
+        use MmapChunk::Commit;
+        for rc in [-libc::EPIPE, -libc::ESTRPIPE] {
+            let (out, bytes) = script(&[19, 27, 34, 42], &[
+                (0, Commit(4, 2)), (2, Commit(2, rc.into())), (2, Commit(2, 2)),
+            ], &[(MmapOp::Recover(rc), 0)]);
+            let destructive = rc == -libc::EPIPE;
+            assert_eq!(out.status, Ok(()));
+            assert_eq!(out.progress.invalidated_through, destructive.then_some(2));
+            assert_eq!(bytes, [19, 27, 34, 42]);
+            let mut window = AudioByteWindow::with_capacity(4);
+            window.append(&bytes);
+            let mut music = MmapMusicProgress { received: 4, ..MmapMusicProgress::default() };
+            music.account(out, &mut window, None, 1).unwrap();
+            assert_eq!((music.submitted, music.exposed, music.uncertain), (4, true, destructive));
+        }
+    }
+
+    #[test]
+    fn fd04_first_recovery_depends_on_prior_music_exposure() {
+        use MmapChunk::{AccessError, Commit};
+        for exposed in [false, true] {
+            let (report, bytes) = script(&[11, 22, 33, 44], &[
+                (0, AccessError("mmap_begin", (-libc::EPIPE).into())),
+                (0, Commit(4, 2)),
+                (2, Commit(2, (-libc::ESTRPIPE).into())),
+                (2, Commit(2, 2)),
+            ], &[
+                (MmapOp::Recover(-libc::EPIPE), 0),
+                (MmapOp::Wait, 1),
+                (MmapOp::Recover(-libc::ESTRPIPE), -libc::EIO),
+                (MmapOp::Prepare, 0),
+            ]);
+
+            assert_eq!(report.status, Ok(()));
+            assert_eq!(report.progress.accepted, 4);
+            assert_eq!(report.progress.invalidated_through, Some(2));
+            assert_eq!(bytes, [11, 22, 33, 44]);
+
+            let first = report.progress.fd04_first.unwrap();
+            let positive = report.progress.fd04_first_positive.unwrap();
+
+            assert_eq!((first.op, first.op_rc, first.through),
+                ("mmap_begin", i64::from(-libc::EPIPE), 0));
+            assert_eq!((positive.op, positive.op_rc, positive.through),
+                ("mmap_commit", i64::from(-libc::ESTRPIPE), 2));
+            assert_eq!(positive.recovery.unwrap().rc, -libc::EIO);
+            assert_eq!(positive.prepare_rc, Some(0));
+
+            let mut window = AudioByteWindow::with_capacity(4);
+            window.append(&bytes);
+            let earlier = u64::from(exposed);
+            let mut music = MmapMusicProgress {
+                received: 4 + earlier,
+                submitted: earlier,
+                exposed,
+                ..Default::default()
+            };
+
+            let before = Fd04Trace::before(&music);
+            let detail = Fd04Detail::write(&report, exposed);
+            let site = Fd04Site {
+                media: 28, attempt: Some(14), word: 13, play: Some(9),
+                handle: Some(2), rate: Some(44100),
+            };
+
+            assert_eq!(music.account(report, &mut window, None, 1), Ok(()));
+            let mut trace = Fd04Trace::default();
+            trace.capture(before, &music, &window, None, 1, site, "stream", detail);
+            let record = trace.first.unwrap();
+
+            assert_eq!(record.detail.stamp.unwrap().through, if exposed { 0 } else { 2 });
+            assert_eq!(record.detail.report_through, Some(2));
+            assert_eq!((record.received, record.submitted, record.rejected, record.pending),
+                (4 + earlier, 4 + earlier, 0, Some(0)));
+            assert_eq!(record.site.attempt, Some(14));
+            assert_eq!(record.site.word, 13);
+            assert_eq!(record.site.handle, Some(2));
+            assert!(music.uncertain && music.exposed);
+
+            // A later retirement must not replace the first cause.
+            let before = Fd04Trace::before(&music);
+            music.retire();
+            trace.capture(before, &music, &window, None, 1,
+                Fd04Site { handle: Some(3), ..site }, "retry",
+                Fd04Detail::reason("forced_handle_drop", Some(-libc::EIO)));
+            assert_eq!(trace.first.unwrap().site.handle, Some(2));
+            assert_eq!(trace.first.unwrap().phase, "stream");
+
+            // A later successful retirement cannot redeem old uncertainty.
+            music.finish_retirement(Ok(()));
+            assert!(music.uncertain);
+        }
+    }
+
+    #[test]
+    fn fd04_suspend_recovery_outcome_matrix() {
+        for (raw, prepare, expected_status) in [
+            (Some(0), None, Ok(())),
+            (Some(-libc::EIO), Some(0), Ok(())),
+            (Some(-libc::EIO), Some(-libc::ENODEV), Err(-libc::ENODEV)),
+            (Some(-libc::EAGAIN), None, Err(-libc::ESTRPIPE)),
+            (None, None, Err(-libc::ESTRPIPE)),
+        ] {
+            let mut transfers = 0;
+            let mut recover_calls = 0;
+            let mut prepare_calls = 0;
+
+            let report = running().mmap_write_loop_observed(
+                4, &|| false,
+                |at, remaining| {
+                    transfers += 1;
+                    match transfers {
+                        1 => {
+                            assert_eq!((at, remaining), (0, 4));
+                            MmapChunk::Commit(4, 2)
+                        }
+                        2 => {
+                            assert_eq!((at, remaining), (2, 2));
+                            MmapChunk::Commit(2, (-libc::ESTRPIPE).into())
+                        }
+                        3 => {
+                            assert_eq!((at, remaining), (2, 2));
+                            MmapChunk::Commit(2, 2)
+                        }
+                        _ => panic!("unexpected transfer"),
+                    }
+                },
+                |op| {
+                    match op {
+                        MmapOp::Recover(rc) => {
+                            assert_eq!(rc, -libc::ESTRPIPE);
+                            recover_calls += 1;
+                            Fd04IoResult::resume(raw)
+                        }
+                        MmapOp::Prepare => {
+                            prepare_calls += 1;
+                            Fd04IoResult::from(prepare.expect("unexpected prepare"))
+                        }
+                        _ => panic!("unexpected ALSA operation: {op:?}"),
+                    }
+                },
+            );
+
+            assert_eq!(recover_calls, 1);
+            assert_eq!(prepare_calls, usize::from(prepare.is_some()));
+            assert_eq!(report.status, expected_status);
+
+            let accepted = if expected_status.is_ok() { 4 } else { 2 };
+
+            assert_eq!(report.progress.accepted, accepted);
+            assert_eq!(transfers, if expected_status.is_ok() { 3 } else { 2 });
+
+            let invalidated = raw != Some(0);
+
+            assert_eq!(
+                report.progress.invalidated_through,
+                invalidated.then_some(2)
+            );
+
+            if invalidated {
+                let stamp = report.progress.fd04_first_positive.unwrap();
+                assert_eq!(stamp.op, "mmap_commit");
+                assert_eq!(stamp.op_rc, i64::from(-libc::ESTRPIPE));
+                assert_eq!(stamp.through, 2);
+                assert_eq!(stamp.recovery.unwrap().resume_raw, raw);
+                assert_eq!(stamp.recovery.unwrap().called, raw.is_some());
+                assert_eq!(stamp.prepare_rc, prepare);
+
+                let normalized = match raw {
+                    Some(rc) if rc != -libc::EAGAIN => rc,
+                    _ => -libc::ESTRPIPE,
+                };
+
+                assert_eq!(stamp.recovery.unwrap().rc, normalized);
+            } else {
+                assert!(report.progress.fd04_first.is_none());
+                assert!(report.progress.fd04_first_positive.is_none());
+            }
+
+            let mut window = AudioByteWindow::with_capacity(4);
+            window.append(&[11, 22, 33, 44]);
+
+            let mut music = MmapMusicProgress {
+                received: 4,
+                ..Default::default()
+            };
+
+            let before = Fd04Trace::before(&music);
+            let detail = Fd04Detail::write(&report, before.1);
+
+            assert_eq!(
+                music.account(report, &mut window, None, 1),
+                expected_status
+            );
+
+            let mut trace = Fd04Trace::default();
+
+            trace.capture(before, &music, &window, None, 1,
+                Fd04Site::default(), "tail", detail);
+
+            assert_eq!(music.uncertain, invalidated);
+            assert_eq!(music.submitted, accepted as u64);
+            assert_eq!(window.len(), 4 - accepted);
+            assert_eq!(music.rejected, 0);
+            assert_eq!(trace.first.is_some(), invalidated);
+
+            if let Some(record) = trace.first {
+                assert_eq!(record.phase, "tail");
+                assert_eq!(record.pending, Some((4 - accepted) as u64));
+                assert_eq!(record.detail.accepted, Some(accepted));
+            }
+        }
+    }
+
+    #[test]
+    fn fd04_wait_recovery_retains_the_committed_prefix() {
+        use MmapChunk::Commit;
+
+        let (report, bytes) = script(&[11, 22, 33, 44], &[
+            (0, Commit(4, 2)),
+            (2, Commit(2, 0)),
+            (2, Commit(2, 2)),
+        ], &[
+            (MmapOp::Wait, -libc::EPIPE),
+            (MmapOp::Recover(-libc::EPIPE), 0),
+        ]);
+
+        assert_eq!(report.status, Ok(()));
+        assert_eq!(report.progress.accepted, 4);
+        assert_eq!(report.progress.invalidated_through, Some(2));
+        assert_eq!(bytes, [11, 22, 33, 44]);
+
+        let stamp = report.progress.fd04_first_positive.unwrap();
+
+        assert_eq!(stamp.op, "wait");
+        assert_eq!(stamp.op_rc, i64::from(-libc::EPIPE));
+        assert_eq!(stamp.through, 2);
+        assert_eq!(stamp.recovery.unwrap().rc, 0);
+
+        let mut window = AudioByteWindow::with_capacity(4);
+        window.append(&bytes);
+
+        let mut music = MmapMusicProgress {
+            received: 4,
+            ..Default::default()
+        };
+
+        let before = Fd04Trace::before(&music);
+        let detail = Fd04Detail::write(&report, before.1);
+
+        music.account(report, &mut window, None, 1).unwrap();
+
+        let mut trace = Fd04Trace::default();
+
+        trace.capture(before, &music, &window, None, 1,
+            Fd04Site::default(), "stream", detail);
+
+        assert!(music.uncertain);
+        assert_eq!(music.submitted, 4);
+        assert_eq!(music.rejected, 0);
+        assert_eq!(window.len(), 0);
+        assert_eq!(trace.first.unwrap().detail.stamp.unwrap().op, "wait");
+    }
+
+    #[test]
+    fn fd04_forced_drop_preserves_suffix_and_first_handle() {
+        use MmapChunk::Commit;
+
+        let markers = [11, 22, 33, 44];
+
+        let (report, mut accepted_bytes) = script(&markers, &[
+            (0, Commit(4, 2)),
+            (2, Commit(2, (-libc::EIO).into())),
+        ], &[
+            (MmapOp::Recover(-libc::EIO), -libc::EIO),
+        ]);
+
+        let mut window = AudioByteWindow::with_capacity(4);
+        window.append(&markers);
+
+        let mut music = MmapMusicProgress {
+            received: 4,
+            ..Default::default()
+        };
+
+        let mut trace = Fd04Trace::default();
+
+        let site = Fd04Site {
+            media: 28,
+            attempt: Some(14),
+            word: 13,
+            play: Some(9),
+            handle: Some(1),
+            rate: Some(44100),
+        };
+
+        let (rc, detail) = trace.account_write(report, &mut music, &mut window, None, 1,
+            site, "stream").unwrap_err();
+        assert_eq!(rc, -libc::EIO);
+        assert!(music.exposed && !music.uncertain);
+        assert!(trace.first.is_none());
+        assert_eq!(window.peek_prefix(2), Some(&markers[2..]));
+
+        let before = Fd04Trace::before(&music);
+        music.retire();
+
+        trace.capture(before, &music, &window, None, 1,
+            site, "retry",
+            Fd04Detail::write_failure(detail, "forced_handle_drop", rc));
+
+        let first = trace.first.unwrap();
+
+        assert_eq!(first.site.handle, Some(1));
+        assert_eq!(first.phase, "retry");
+        assert_eq!(first.submitted, 2);
+        assert_eq!(first.pending, Some(2));
+        let stamp = first.detail.stamp.unwrap();
+        assert_eq!((stamp.op, stamp.op_rc, stamp.through),
+            ("mmap_commit", i64::from(-libc::EIO), 2));
+        assert_eq!(stamp.recovery.unwrap().rc, -libc::EIO);
+        assert!(music.uncertain);
+
+        let (last, suffix) = script(
+            window.peek_prefix(2).unwrap(),
+            &[(0, Commit(2, 2))],
+            &[],
+        );
+
+        accepted_bytes.extend(suffix);
+
+        assert_eq!(music.account(last, &mut window, None, 1), Ok(()));
+        assert_eq!(accepted_bytes, markers);
+        assert_eq!(music.received, 4);
+        assert_eq!(music.submitted, 4);
+        assert_eq!(music.rejected, 0);
+
+        let before = Fd04Trace::before(&music);
+
+        music.finish_retirement(Ok(()));
+
+        trace.capture(before, &music, &window, None, 1,
+            Fd04Site { handle: Some(2), ..site }, "terminal",
+            Fd04Detail::reason("later_retirement", Some(0)));
+
+        assert!(music.uncertain);
+        assert!(!music.exposed);
+        assert_eq!(trace.first.unwrap().site.handle, Some(1));
+    }
+
+    #[test]
+    fn fd04_access_commit_and_wait_failures_survive_late_uncertainty() {
+        use MmapChunk::{AccessError, Commit};
+
+        for (op, chunk, wait) in [
+            ("avail_update", AccessError("avail_update", (-libc::EIO).into()), false),
+            ("mmap_begin", AccessError("mmap_begin", (-libc::EIO).into()), false),
+            ("mmap_commit", Commit(2, (-libc::EIO).into()), false),
+            ("wait", Commit(2, 0), true),
+        ] {
+            for tail in [false, true] {
+                let mut commands = Vec::new();
+                if wait {
+                    commands.push((MmapOp::Wait, -libc::EIO));
+                }
+                commands.push((MmapOp::Recover(-libc::EIO), -libc::EACCES));
+                let source = [11, 22, 33, 44];
+                let (report, accepted) = script(&source,
+                    &[(0, Commit(4, 2)), (2, chunk)], &commands);
+                assert_eq!(accepted, source[..2]);
+                let mut window = AudioByteWindow::with_capacity(4);
+                window.append(&source);
+                let mut music = MmapMusicProgress { received: 4, ..Default::default() };
+                let site = Fd04Site {
+                    media: 28, attempt: Some(14), word: 13, play: Some(9),
+                    handle: Some(1), rate: Some(44100),
+                };
+                let mut trace = Fd04Trace::default();
+                let (rc, detail) = trace.account_write(report, &mut music, &mut window, None,
+                    1, site, if tail { "tail" } else { "stream" }).unwrap_err();
+                assert_eq!(rc, -libc::EACCES);
+                assert!(music.exposed && !music.uncertain && trace.first.is_none());
+
+                let before = Fd04Trace::before(&music);
+                let (phase, reason) = if tail {
+                    music.uncertain = true;
+                    ("tail", "tail_write_failure")
+                } else {
+                    music.retire();
+                    ("retry", "forced_handle_drop")
+                };
+                trace.capture(before, &music, &window, None, 1, site, phase,
+                    Fd04Detail::write_failure(detail, reason, rc));
+                let first = trace.first.unwrap();
+                let stamp = first.detail.stamp.unwrap();
+                assert_eq!(stamp.op, op);
+                assert_eq!((stamp.op_rc, stamp.through), (i64::from(-libc::EIO), 2));
+                let recovery = stamp.recovery.unwrap();
+                assert!(recovery.called);
+                assert_eq!(recovery.rc, -libc::EACCES);
+                assert_eq!(first.detail.reason, reason);
+                assert_eq!(first.detail.report_rc, Some(-libc::EACCES));
+                assert_eq!(first.detail.outcome_rc, Some(-libc::EACCES));
+                assert_eq!(first.detail.accepted, Some(2));
+                assert_eq!(first.detail.report_through, None);
+                assert_eq!((first.received, first.submitted, first.pending), (4, 2, Some(2)));
+                assert_eq!((first.site.media, first.site.attempt, first.site.handle),
+                    (28, Some(14), Some(1)));
+                assert_eq!(window.peek_prefix(2), Some(&source[2..]));
+
+                let (later, _) = script(&source[2..],
+                    &[(0, Commit(2, (-libc::EPIPE).into()))],
+                    &[(MmapOp::Recover(-libc::EPIPE), -libc::EPIPE)]);
+                assert!(trace.account_write(later, &mut music, &mut window, None, 1,
+                    Fd04Site { handle: Some(2), ..site }, "stream").is_err());
+                assert_eq!(trace.first.unwrap().detail.stamp.unwrap().op, op);
+                assert_eq!(trace.first.unwrap().site.handle, Some(1));
+                eprintln!("causal late capture: phase={phase} op={op} raw={} recovery={} accepted=2 pending=2",
+                    stamp.op_rc, recovery.rc);
+            }
+        }
+    }
+
+    #[test]
+    fn fd04_start_failure_retains_recovery_or_skipped_recovery() {
+        for (start_rc, expected_recovery) in [(-libc::EIO, Some(0)), (-libc::EAGAIN, None)] {
+            let mut ctx = running();
+            ctx.started = false;
+            ctx.primed_frames = ctx.period_frames * 3 - 1;
+            ctx.start_fail_count = 4;
+            let mut recovery_calls = 0;
+            let report = ctx.mmap_write_loop(2, &|| false,
+                |accepted, remaining| {
+                    assert_eq!((accepted, remaining), (0, 2));
+                    MmapChunk::Commit(2, 1)
+                },
+                |op| match op {
+                    MmapOp::Start => start_rc,
+                    MmapOp::Recover(rc) => {
+                        assert_eq!(rc, start_rc);
+                        recovery_calls += 1;
+                        0
+                    }
+                    op => panic!("unexpected operation {op:?}"),
+                });
+            assert_eq!(report.status, Err(start_rc));
+            assert_eq!(ctx.start_fail_count, 5);
+            assert_eq!(report.progress.invalidated_through, None);
+            let stamp = report.progress.fd04_failure.unwrap();
+            assert_eq!((stamp.op, stamp.op_rc, stamp.through), ("start", i64::from(start_rc), 1));
+            assert_eq!(stamp.recovery.map(|recovery| (recovery.called, recovery.rc)),
+                expected_recovery.map(|rc| (true, rc)));
+            assert_eq!(recovery_calls, usize::from(expected_recovery.is_some()));
+        }
+    }
+
+    #[test]
+    fn fd04_protocol_commit_failure_reports_raw_result_without_recovery() {
+        let mut window = AudioByteWindow::with_capacity(4);
+        window.append(&[11, 22, 33, 44]);
+        let (report, _) = script(&[11, 22, 33, 44], &[
+            (0, MmapChunk::Commit(4, 2)),
+            (2, MmapChunk::Commit(2, 3)),
+        ], &[]);
+        let mut music = MmapMusicProgress { received: 4, ..Default::default() };
+        let mut trace = Fd04Trace::default();
+        assert!(trace.account_write(report, &mut music, &mut window, None, 1,
+            Fd04Site::default(), "stream").is_err());
+        let first = trace.first.unwrap();
+        let stamp = first.detail.stamp.unwrap();
+        assert_eq!((stamp.op, stamp.op_rc, stamp.through), ("mmap_commit", 3, 2));
+        assert!(stamp.recovery.is_none());
+        assert!(first.journal_entry().contains("op=mmap_commit op_rc=3 recovery_called=false recovery_rc=na"));
+    }
+
+    #[test]
+    fn fd04_terminal_result_and_deferred_emission() {
+        use MmapChunk::Commit;
+
+        for destructive in [false, true] {
+            let fence = super::pi6_2_tests::armed();
+
+            let (report, bytes) = if destructive {
+                script(&[11, 22, 33, 44], &[
+                    (0, Commit(4, 2)),
+                    (2, Commit(2, (-libc::EPIPE).into())),
+                    (2, Commit(2, 2)),
+                ], &[
+                    (MmapOp::Recover(-libc::EPIPE), 0),
+                ])
+            } else {
+                script(&[11, 22, 33, 44],
+                    &[(0, Commit(4, 4))], &[])
+            };
+
+            let mut window = AudioByteWindow::with_capacity(4);
+            window.append(&bytes);
+
+            let mut music = MmapMusicProgress {
+                received: 4,
+                ..Default::default()
+            };
+
+            let site = Fd04Site {
+                media: 1,
+                attempt: Some(14),
+                word: fence.word(),
+                play: Some(5),
+                handle: Some(1),
+                rate: Some(44100),
+            };
+
+            let before = Fd04Trace::before(&music);
+            let detail = Fd04Detail::write(&report, before.1);
+
+            music.account(report, &mut window, None, 1).unwrap();
+
+            let mut trace = Fd04Trace::default();
+
+            trace.capture(before, &music, &window, None, 1,
+                site, "tail", detail);
+
+            assert_eq!(trace.first.is_some(), destructive);
+
+            // Simulate the existing successful retirement result.
+            // This must not clear uncertainty caused by earlier recovery.
+            music.finish_retirement(Ok(()));
+
+            assert_eq!(music.uncertain, destructive);
+
+            let mut context = None;
+
+            complete_mmap_writer_observed(
+                &fence, &mut context, &mut music, &window, 1,
+                1, fence.word(), 5, &|| false, &|| false,
+                Some((&mut trace, site)),
+            ).unwrap();
+
+            let result = fence.take_result(1, fence.word(), 5).unwrap();
+
+            assert_eq!(
+                result.outcome,
+                if destructive { Err(-libc::ENODATA) } else { Ok(4) }
+            );
+
+            assert!(trace.first.is_none());
+
+            // Emission consumes the record. A repeat cannot emit it again.
+            trace.emit();
+
+            assert!(trace.first.is_none());
+            assert!(fence.take_result(1, fence.word(), 5).is_none());
+        }
+    }
+
+    #[test]
+    fn fd04_blocked_and_failed_sink_does_not_hold_writer_operations() {
+        use std::sync::mpsc::{channel, Sender, TryRecvError};
+
+        const DEADLINE: Duration = Duration::from_secs(2);
+
+        struct InstrumentedPcm(u64, Sender<u64>);
+        impl Drop for InstrumentedPcm {
+            fn drop(&mut self) {
+                self.1.send(self.0).unwrap();
+            }
+        }
+
+        fn record(media: u64, word: u64, phase: &'static str) -> Fd04Record {
+            Fd04Record {
+                site: Fd04Site {
+                    media, attempt: Some(media + 10), word, play: Some(5),
+                    handle: Some(media + 20), rate: Some(44100),
+                },
+                phase,
+                detail: Fd04Detail::reason("test_uncertainty", None),
+                received: 4, submitted: 4, rejected: 0, pending: Some(0),
+                exposed_before: true,
+            }
+        }
+
+        let (blocked, entered) = channel();
+        let (unblock, release) = channel();
+        let (attempted, attempts) = channel();
+        let (socket, peer) = UnixDatagram::pair().unwrap();
+        drop(peer); // Every actual send fails on the disconnected private sink.
+        let delivery = Fd04Delivery::start(move |record| {
+            if record.site.media == 99 {
+                blocked.send(()).unwrap();
+                release.recv_timeout(DEADLINE * 2).unwrap();
+            }
+            let result = socket.send(record.journal_entry().as_bytes());
+            attempted.send((record, result.as_ref().err().and_then(io::Error::raw_os_error)))
+                .unwrap();
+            result.map(|_| ())
+        }).unwrap();
+
+        // Seed under the queue lock so the consumer is known to be blocked
+        // before the writer starts. All later insertions use the real handoff.
+        {
+            let mut pending = delivery.pending.lock().unwrap();
+            pending.push_back(record(99, 13, "seed"));
+            delivery.ready.notify_one();
+        }
+        entered.recv_timeout(DEADLINE).unwrap();
+
+        let failure = Arc::new(super::pi6_2_tests::armed());
+        let success = Arc::new(super::pi6_2_tests::armed());
+        let failure_worker = Arc::clone(&failure);
+        let success_worker = Arc::clone(&success);
+        let worker_delivery = Arc::clone(&delivery);
+        let (dropped, drops) = channel();
+
+        let writer = thread::spawn(move || {
+            let window = AudioByteWindow::with_capacity(4);
+            for (uncertain, fence) in [(true, failure_worker), (false, success_worker)] {
+                let mut music = MmapMusicProgress {
+                    received: 4, submitted: 4, exposed: uncertain, ..Default::default()
+                };
+                let terminal = record(1, fence.word(), "terminal");
+                let mut trace = Fd04Trace::new(Some(&worker_delivery));
+                let before = Fd04Trace::before(&music);
+                music.retire();
+                trace.capture(before, &music, &window, None, 1,
+                    terminal.site, terminal.phase, terminal.detail);
+                complete_mmap_writer_observed(
+                    &fence, &mut None, &mut music, &window, 1, 1, fence.word(), 5,
+                    &|| false, &|| false, Some((&mut trace, terminal.site)),
+                ).unwrap();
+                trace.emit(); // Consumed by terminal publication, so never queued twice.
+            }
+
+            // These are the actual source-cut/final-exit release boundary
+            // with instrumented context destruction instead of a live ALSA handle.
+            for (media, phase) in [(2, "fence"), (3, "exit")] {
+                let outgoing = record(media, 13, phase);
+                let mut trace = Fd04Trace::new(Some(&worker_delivery));
+                let mut music = MmapMusicProgress {
+                    received: 4, submitted: 4, exposed: true, ..Default::default()
+                };
+                let before = Fd04Trace::before(&music);
+                music.retire();
+                trace.capture(before, &music, &window, None, 1,
+                    outgoing.site, outgoing.phase, outgoing.detail);
+                let mut context = Some(InstrumentedPcm(media, dropped.clone()));
+                trace.release_context(&mut context);
+                assert!(context.is_none());
+                trace.emit();
+            }
+            for index in 3..FD04_QUEUE_CAPACITY {
+                worker_delivery.submit(record(index as u64 + 10, 13, "fill"));
+            }
+        });
+        let (joined, join_result) = channel();
+        thread::spawn(move || joined.send(writer.join()).unwrap());
+
+        // Observe all required operations before releasing the sink.
+        join_result.recv_timeout(DEADLINE).unwrap().unwrap();
+        assert_eq!(failure.take_result(1, failure.word(), 5).unwrap().outcome, Err(-libc::ENODATA));
+        assert_eq!(success.take_result(1, success.word(), 5).unwrap().outcome, Ok(4));
+        assert_eq!(drops.recv_timeout(DEADLINE).unwrap(), 2);
+        assert_eq!(drops.recv_timeout(DEADLINE).unwrap(), 3);
+        assert!(matches!(attempts.try_recv(), Err(TryRecvError::Empty)));
+        eprintln!("blocked sink: incomplete and successful results visible, both contexts dropped, writer joined");
+
+        let mut overflow = Fd04Trace::new(Some(&delivery));
+        overflow.first = Some(record(100, 13, "overflow"));
+        overflow.emit();
+        assert!(overflow.first.is_none());
+        let queued: Vec<_> = delivery.pending.lock().unwrap().iter()
+            .map(|record| record.site.media).collect();
+        let expected: Vec<_> = [1, 2, 3].into_iter()
+            .chain((3..FD04_QUEUE_CAPACITY).map(|index| index as u64 + 10))
+            .collect();
+        assert_eq!(queued, expected);
+        eprintln!("saturation: {} records queued and one in flight; excess dropped", queued.len());
+
+        unblock.send(()).unwrap();
+        for media in [99].into_iter().chain(expected) {
+            let (attempt, error) = attempts.recv_timeout(DEADLINE).unwrap();
+            assert!(matches!(error, Some(libc::ECONNREFUSED | libc::ENOTCONN)));
+            assert_eq!(attempt.site.media, media);
+            assert_eq!(attempt.site.attempt, Some(media + 10));
+            assert_eq!(attempt.site.handle, Some(media + 20));
+            assert_eq!(attempt.site.word, if media == 1 { failure.word() } else { 13 });
+            eprintln!("failed sink: one attempt media={media} attempt={} phase={} errno={error:?}",
+                attempt.site.attempt.unwrap(), attempt.phase);
+        }
+        overflow.emit(); // A dropped record cannot be submitted after space frees.
+        assert!(delivery.pending.lock().unwrap().is_empty());
+        assert!(matches!(attempts.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn fd04_resume_adapter_preserves_raw_and_normalized_results() {
+        let deferred = Fd04IoResult::resume(Some(-libc::EAGAIN));
+        assert_eq!(deferred.rc, -libc::ESTRPIPE);
+        assert_eq!(deferred.resume_raw, Some(-libc::EAGAIN));
+        assert!(deferred.called);
+
+        let guarded = Fd04IoResult::resume(None);
+        assert_eq!(guarded.rc, -libc::ESTRPIPE);
+        assert_eq!(guarded.resume_raw, None);
+        assert!(!guarded.called);
+
+        let successful = Fd04IoResult::resume(Some(0));
+        assert_eq!(successful.rc, 0);
+        assert_eq!(successful.resume_raw, Some(0));
+        assert!(successful.called);
+
+        let failed = Fd04IoResult::resume(Some(-libc::EIO));
+        assert_eq!(failed.rc, -libc::EIO);
+        assert_eq!(failed.resume_raw, Some(-libc::EIO));
+    }
+
+    #[test]
+    fn fd04_zero_prefix_without_previous_exposure_does_not_latch() {
+        let (report, bytes) = script(&[17, 23], &[
+            (0, MmapChunk::AccessError("mmap_begin", (-libc::EPIPE).into())),
+            (0, MmapChunk::Commit(2, 2)),
+        ], &[
+            (MmapOp::Recover(-libc::EPIPE), 0),
+            (MmapOp::Wait, 1),
+        ]);
+
+        assert_eq!(report.progress.invalidated_through, Some(0));
+        assert_eq!(report.progress.fd04_first.unwrap().through, 0);
+        assert!(report.progress.fd04_first_positive.is_none());
+
+        let mut window = AudioByteWindow::with_capacity(2);
+        window.append(&bytes);
+        let mut music = MmapMusicProgress { received: 2, ..Default::default() };
+        let before = Fd04Trace::before(&music);
+        let detail = Fd04Detail::write(&report, before.1);
+
+        assert_eq!(music.account(report, &mut window, None, 1), Ok(()));
+        let mut trace = Fd04Trace::default();
+        trace.capture(before, &music, &window, None, 1,
+            Fd04Site::default(), "stream", detail);
+
+        assert!(trace.first.is_none());
+        assert!(!music.uncertain);
+        assert_eq!(music.submitted, 2);
+        assert!(music.exposed);
+    }
+
+    #[test]
+    fn fd04_suspend_prepare_cancellation_retains_first_stamp() {
+        let cancelled = Cell::new(false);
+        let report = running().mmap_write_loop_observed(
+            4, &|| cancelled.get(),
+            |at, _| {
+                if at == 0 {
+                    MmapChunk::Commit(4, 2)
+                } else {
+                    MmapChunk::Commit(2, (-libc::ESTRPIPE).into())
+                }
+            },
+            |op| {
+                assert_eq!(op, MmapOp::Recover(-libc::ESTRPIPE));
+                cancelled.set(true);
+                Fd04IoResult::resume(Some(-libc::EIO))
+            },
+        );
+
+        assert_eq!(report.status, Err(-libc::ECANCELED));
+        assert_eq!(report.progress.accepted, 2);
+        assert_eq!(report.progress.invalidated_through, Some(2));
+
+        let stamp = report.progress.fd04_first_positive.unwrap();
+        assert_eq!(stamp.op, "mmap_commit");
+        assert_eq!(stamp.recovery.unwrap().resume_raw, Some(-libc::EIO));
+        assert_eq!(stamp.prepare_rc, None);
+    }
+
+    #[test]
+    fn fd04_retirement_capture_keeps_outgoing_identity() {
+        let window = AudioByteWindow::with_capacity(8);
+        let site = Fd04Site {
+            media: 65, attempt: Some(41), word: 13, play: Some(9),
+            handle: Some(4), rate: Some(44100),
+        };
+
+        for phase in ["pause", "gap", "rate", "terminal"] {
+            let mut music = MmapMusicProgress {
+                received: 1, submitted: 1, exposed: true,
+                ..Default::default()
+            };
+            let mut trace = Fd04Trace::default();
+
+            // The existing missing-context EPROTO defense is retained.
+            let outcome = trace.retire(&mut None, &mut music, phase == "pause",
+                &|| false, &window, None, 8, site, phase);
+            assert_eq!(outcome, Err(-libc::EPROTO));
+            assert!(music.uncertain && !music.exposed);
+
+            let record = trace.first.unwrap();
+            assert_eq!(record.site.media, 65);
+            assert_eq!(record.site.attempt, Some(41));
+            assert_eq!(record.phase, phase);
+            assert_eq!(record.pending, Some(0));
+            assert_eq!(record.detail.outcome_rc, Some(-libc::EPROTO));
+
+            // New interval: no outgoing record or uncertainty is inherited.
+            let mut successor = Fd04Trace::default();
+            let mut clean = MmapMusicProgress {
+                received: 1, submitted: 1, ..Default::default()
+            };
+            assert_eq!(successor.retire(&mut None, &mut clean, false,
+                &|| false, &window, None, 8,
+                Fd04Site { media: 66, word: 17, ..site }, "terminal"), Ok(()));
+            assert!(successor.first.is_none());
+            assert!(!clean.uncertain);
+        }
+    }
+
+    #[test]
+    fn primer_prefix_does_not_enter_music_accounting() {
+        let mut primer = MmapProgress::default();
+        primer.append_primer(MmapProgress { accepted: 8, invalidated_through: None, ..MmapProgress::default() }).unwrap();
+        primer.append_primer(MmapProgress { accepted: 3, invalidated_through: Some(2), ..MmapProgress::default() }).unwrap();
+        assert_eq!((primer.accepted, primer.invalidated_through), (11, Some(10)));
+        let mut music = MmapMusicProgress { received: 1, ..MmapMusicProgress::default() };
+        let mut window = AudioByteWindow::with_capacity(4);
+        window.append(&[79, 31, 24, 57]);
+        music.account(MmapWriteReport::new(), &mut window, None, 4).unwrap();
+        assert_eq!(music.submitted, 0);
+        assert_eq!(window.peek_prefix(4), Some(&[79, 31, 24, 57][..]));
+    }
+
+    #[test]
+    fn held_cursor_preserves_older_residual_and_exact_marker_sequence() {
+        gst::init().unwrap();
+        let caps = gst::Caps::builder("audio/x-raw").field("format", "S16LE")
+            .field("layout", "interleaved").field("channels", 2i32).field("rate", 48_000i32).build();
+        let frames = [21, 22, 23, 24, 31, 32, 33, 34];
+        let buffer = gst::Buffer::from_slice(frames.to_vec());
+        let sample = gst::Sample::builder().caps(&caps).buffer(&buffer).build();
+        assert!(MmapHeldSample::new(sample.clone(), mmap_audio_format_from_preference("S32LE")).is_err());
+        let incoming = MmapHeldSample::new(sample, mmap_audio_format_from_preference("S16LE")).unwrap();
+        let mut held = None;
+        let mut window = AudioByteWindow::with_capacity(8);
+        assert_eq!(window.buf.capacity(), 8);
+        window.append(&[11, 12, 13, 14]);
+        let mut music = MmapMusicProgress { received: 1, ..MmapMusicProgress::default() };
+        music.admit(incoming, &window, &mut held, 4).unwrap();
+        assert!(!held.as_mut().unwrap().stage(&mut window, 4).unwrap());
+        assert_eq!(held.as_ref().unwrap().cursor, 4);
+        music.check(&window, held.as_ref(), 4).unwrap();
+        let before = window.peek_prefix(8).unwrap().to_vec();
+        let report = MmapWriteReport {
+            progress: MmapProgress { accepted: 2, invalidated_through: None, ..MmapProgress::default() }, status: Ok(()),
+        };
+        music.account(report, &mut window, held.as_ref(), 4).unwrap();
+        assert!(held.as_mut().unwrap().stage(&mut window, 4).unwrap());
+        assert_eq!(held.take().unwrap().cursor, 8);
+        music.check(&window, None, 4).unwrap();
+        assert_eq!(before, [11, 12, 13, 14, 21, 22, 23, 24]);
+        assert_eq!(window.peek_prefix(4), Some(&frames[4..]));
+        assert_eq!(stage_mmap_cursor(&mut window, 4, &frames, 1), Err(-libc::EINVAL));
+    }
+
+    fn sample_bytes(bytes: &[u8]) -> gst::Sample {
+        let caps = gst::Caps::builder("audio/x-raw").field("format", "S16LE")
+            .field("layout", "interleaved").field("channels", 2i32).field("rate", 48_000i32).build();
+        let buffer = gst::Buffer::from_slice(bytes.to_vec());
+        gst::Sample::builder().caps(&caps).buffer(&buffer).build()
+    }
+
+    fn segment(word: u64) -> gst::MiniObject {
+        let time = gst::FormattedSegment::<gst::ClockTime>::new();
+        mmap_stamp_event(&gst::event::Segment::new(&time), word).upcast()
+    }
+
+    #[test]
+    fn straddling_pull_consumes_new_boundary_and_keeps_first_incoming_marker() {
+        gst::init().unwrap();
+        let fence = MmapIntakeFence::new();
+        let old = fence.word();
+        let mut order = MmapIntakeOrder::default();
+        assert!(matches!(order.classify(segment(old), old, old), Ok(MmapPulled::Event)));
+        fence.cut(MMAP_FENCE_FLUSHING, true);
+        let new = fence.pad_flush_stop().unwrap();
+        let flush = mmap_stamp_event(&gst::event::FlushStop::new(true), new);
+        assert!(matches!(order.classify(flush.upcast(), old, new), Ok(MmapPulled::Event)));
+        assert!(!order.allows(new, new));
+        assert!(matches!(order.classify(segment(old), old, new), Ok(MmapPulled::Event)));
+        assert!(!order.allows(new, new));
+        assert!(matches!(order.classify(segment(new), new, new), Ok(MmapPulled::Event)));
+        let first = [71, 73, 79, 83];
+        let Ok(MmapPulled::Sample(sample)) = order.classify(sample_bytes(&first).upcast(), new, new)
+            else { panic!("first incoming sample was not admitted"); };
+        let incoming = MmapHeldSample::new(sample, mmap_audio_format_from_preference("S16LE")).unwrap();
+        let mut window = AudioByteWindow::with_capacity(4);
+        let mut held = None;
+        let mut music = MmapMusicProgress::default();
+        music.admit(incoming, &window, &mut held, 4).unwrap();
+        assert!(held.take().unwrap().stage(&mut window, 4).unwrap());
+        music.check(&window, None, 4).unwrap();
+        assert_eq!(window.peek_prefix(4), Some(&first[..]));
+    }
+
+    #[test]
+    fn old_held_source_is_rejected_once_without_consuming_incoming_pcm() {
+        gst::init().unwrap();
+        let fence = MmapIntakeFence::new();
+        let old = fence.word();
+        let mut order = MmapIntakeOrder::default();
+        assert!(matches!(order.classify(segment(old), old, old), Ok(MmapPulled::Event)));
+        let old_marker = [11, 19, 23, 29, 31, 37, 41, 43];
+        let mut held = None;
+        let mut window = AudioByteWindow::with_capacity(4);
+        let mut music = MmapMusicProgress::default();
+        let format = mmap_audio_format_from_preference("S16LE");
+        let incoming = MmapHeldSample::new(sample_bytes(&old_marker), format).unwrap();
+        music.admit(incoming, &window, &mut held, 4).unwrap();
+        assert!(!held.as_mut().unwrap().stage(&mut window, 4).unwrap());
+        music.check(&window, held.as_ref(), 4).unwrap();
+        fence.cut(MMAP_FENCE_FLUSHING, true);
+        let new = fence.pad_flush_stop().unwrap();
+        let Ok(MmapPulled::Stale(sample)) = order.classify(sample_bytes(&[47, 53, 59, 61]).upcast(), old, new)
+            else { panic!("old in-flight sample was admitted"); };
+        let frames = mmap_count_frames(mmap_attributable_bytes(&sample, format).unwrap(), 4).unwrap();
+        music.reject_arrival(frames, &window, held.as_ref(), 4).unwrap();
+        music.reject_pending(&mut window, &mut held, 4).unwrap();
+        music.reject_pending(&mut window, &mut held, 4).unwrap();
+        assert_eq!((music.received, music.submitted, music.rejected, window.len()), (3, 0, 3, 0));
+    }
+
+    #[test]
+    fn overcommit_and_unattributed_window_are_rejected_without_consumption() {
+        let marker = [7, 13, 17, 19];
+        let mut window = AudioByteWindow::with_capacity(4);
+        window.append(&marker);
+        let mut music = MmapMusicProgress::default();
+        assert_eq!(music.check(&window, None, 4), Err(-libc::EPROTO));
+        music.received = 1;
+        let report = MmapWriteReport {
+            progress: MmapProgress { accepted: 2, invalidated_through: None, ..MmapProgress::default() }, status: Ok(()),
+        };
+        assert_eq!(music.account(report, &mut window, None, 4), Err(-libc::EPROTO));
+        assert_eq!(music.submitted, 0);
+        assert_eq!(window.peek_prefix(4), Some(&marker[..]));
+        music.check(&window, None, 4).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pi6_2_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_null_and_already_setup_have_distinct_witnesses() {
+        assert_eq!(MmapDrainProof::new(2, 4).unwrap().observe(0, 1), Ok(true));
+        assert_eq!(MmapDrainProof::new(1, 4).err(), Some(-libc::ENODATA));
+        assert_eq!(MmapDrainProof::new(2, 4).unwrap().observe(-libc::EAGAIN, 1), Err(-libc::ENODATA));
+        assert_eq!(MmapDrainProof::new(3, 5).unwrap().observe(0, 1), Err(-libc::ENODATA));
+    }
+
+    pub(super) fn armed() -> MmapIntakeFence {
+        let fence = MmapIntakeFence::new();
+        fence.pad_segment.store(fence.word(), Ordering::Release);
+        *fence.pad_eos.lock().unwrap() = Some((fence.word(), gst::Seqnum::next()));
+        fence
+    }
+
+    #[test]
+    fn cancellation_during_completion_leaves_no_writer_receipt() {
+        let fence = armed();
+        let mut music = MmapMusicProgress { received: 1, submitted: 1, ..Default::default() };
+        let result = complete_mmap_writer(&fence, &mut None, &mut music,
+            &AudioByteWindow::with_capacity(8), 8, 1, fence.word(), 5, &|| true, &|| true);
+        assert_eq!(result, Err(-libc::ECANCELED));
+        assert!(fence.take_result(1, 5, 5).is_none());
+    }
+
+    #[test]
+    fn both_primers_preserve_the_same_source_account_and_one_result() {
+        for primer in [0, 20] {
+            let fence = armed();
+            let mut output_silence = 0;
+            rem2n10_submit_silence(48_000, primer, 480, 8, |zeros, frames| {
+                assert!(zeros.iter().all(|sample| *sample == 0));
+                output_silence += frames;
+                Ok::<(), i32>(())
+            }).unwrap();
+            assert_eq!(output_silence, if primer == 0 { 0 } else { 960 });
+            let mut music = MmapMusicProgress { received: 3, submitted: 3, ..Default::default() };
+            complete_mmap_writer(&fence, &mut None, &mut music,
+                &AudioByteWindow::with_capacity(8), 8, 1, fence.word(), 5, &|| false, &|| false).unwrap();
+            let result = fence.take_result(1, 5, 5).unwrap();
+            assert_eq!(result.outcome, Ok(3));
+            let (eos, revision) = fence.completion_stamp(result.word)
+                .expect("existing writer result must have a live EOS stamp");
+            assert_ne!(revision, 0);
+            // An incorrect endpoint revision cannot consume the success claim.
+            assert!(!fence.claim_success(result.word, eos, revision.wrapping_add(1)));
+            assert!(fence.claim_success(result.word, eos, revision));
+            assert!(!fence.claim_success(result.word, eos, revision));
+            assert!(fence.take_result(1, 5, 5).is_none());
+        }
+    }
+
+    #[test]
+    fn stale_writer_result_cannot_cross_a_source_cut() {
+        let fence = armed();
+        let mut music = MmapMusicProgress { received: 1, submitted: 1, ..Default::default() };
+        complete_mmap_writer(&fence, &mut None, &mut music,
+            &AudioByteWindow::with_capacity(8), 8, 1, fence.word(), 5, &|| false, &|| false).unwrap();
+        fence.cut(MMAP_FENCE_FLUSHING, true);
+        assert!(fence.take_result(1, 5, 5).is_none());
+    }
+
+    #[test]
+    fn earlier_context_loss_outlives_clean_final_retirement() {
+        let fence = armed();
+        let mut music = MmapMusicProgress { received: 4, submitted: 4, exposed: true,
+            ..Default::default() };
+        music.retire();
+        complete_mmap_writer(&fence, &mut None, &mut music,
+            &AudioByteWindow::with_capacity(8), 8, 1, fence.word(), 5, &|| false, &|| false).unwrap();
+        assert_eq!(fence.take_result(1, 5, 5).unwrap().outcome, Err(-libc::ENODATA));
+    }
+
+    #[test]
+    fn eos_services_exact_residual_after_context_release() {
+        let mut window = AudioByteWindow::with_capacity(4096);
+        let expected = vec![27; 384 * 8];
+        window.append(&expected);
+        let mut music = MmapMusicProgress { received: 2304, submitted: 1920, ..Default::default() };
+        let mut context = None;
+        retire_mmap_output(&mut context, &mut music, false, &|| false).unwrap();
+        assert_eq!(mmap_eos_residual(window.len(), 8, context.is_some()), Ok((384, true)));
+        assert_eq!(mmap_eos_residual(window.len(), 8, true), Ok((384, false)));
+        assert_eq!(mmap_eos_residual(0, 8, false), Ok((0, false)));
+        assert_eq!(window.peek_prefix(384 * 8), Some(expected.as_slice()));
+        let report = MmapWriteReport { status: Ok(()), progress:
+            MmapProgress { accepted: 384, invalidated_through: None, ..MmapProgress::default() } };
+        music.account(report, &mut window, None, 8).unwrap();
+        assert_eq!((music.received, music.submitted, window.len()), (2304, 2304, 0));
+    }
+
+    #[test]
+    fn tail_failure_keeps_exact_unaccepted_bytes() {
+        let mut window = AudioByteWindow::with_capacity(8);
+        window.append(&[1, 2, 3, 4, 5, 6]);
+        let mut music = MmapMusicProgress { received: 3, ..Default::default() };
+        let report = MmapWriteReport { status: Err(-libc::EIO), progress:
+            MmapProgress { accepted: 2, invalidated_through: None, ..MmapProgress::default() } };
+        assert_eq!(music.account(report, &mut window, None, 2), Err(-libc::EIO));
+        assert_eq!(window.peek_prefix(2), Some(&[5, 6][..]));
+        assert_eq!((music.submitted, music.rejected), (2, 0));
+    }
+}
+
+#[cfg(test)]
+mod pi6_2_r_pause_tests {
+    use super::*;
+
+    #[test]
+    fn pause_and_resume_keep_output_owner_until_a_source_invalidation() {
+        let fence = MmapIntakeFence::new();
+        let word = fence.word();
+        let gate = AtomicU64::new(REM2N10G_STOP);
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        let play = gate.load(Ordering::Acquire);
+        rem2n10g_transition(&gate, REM2N10G_PAUSED);
+        assert!(!rem2n10g_is_current_play(&gate, play));
+        let live = |stopping, current_media| mmap_output_owner_live(
+            stopping, word, fence.word(), 7, current_media, gate.load(Ordering::Acquire),
+        );
+        assert!(live(false, 7));
+        assert!(!live(true, 7));
+        assert!(!live(false, 8));
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        assert!(live(false, 7));
+        assert!(!rem2n10g_is_current_play(&gate, play));
+        rem2n10g_transition(&gate, REM2N10G_STOP);
+        assert!(!live(false, 7));
+        fence.cut(MMAP_FENCE_FLUSHING, true);
+        rem2n10g_transition(&gate, REM2N10G_PLAYING);
+        assert!(!live(false, 7));
+    }
+
+    #[test]
+    fn pause_releases_qualified_exposure_and_resume_uses_the_exact_suffix() {
+        let marker = [11, 12, 21, 22, 31, 32];
+        let mut window = AudioByteWindow::with_capacity(8);
+        window.append(&marker);
+        let mut music = MmapMusicProgress { received: 3, ..Default::default() };
+        let first = MmapWriteReport { status: Err(-libc::ECANCELED), progress:
+            MmapProgress { accepted: 1, invalidated_through: None, ..MmapProgress::default() } };
+        assert_eq!(music.account(first, &mut window, None, 2), Err(-libc::ECANCELED));
+        assert!(music.exposed);
+        let mut proof = MmapDrainProof::new(2, 4).unwrap();
+        assert_eq!(proof.observe(0, 1), Ok(true));
+        music.finish_retirement(Ok(()));
+        assert!(!music.exposed && !music.uncertain);
+        assert_eq!(window.peek_prefix(4), Some(&marker[2..]));
+        let resumed = MmapWriteReport { status: Ok(()), progress:
+            MmapProgress { accepted: 2, invalidated_through: None, ..MmapProgress::default() } };
+        music.account(resumed, &mut window, None, 2).unwrap();
+        assert_eq!((music.received, music.submitted, music.rejected, window.len()), (3, 3, 0, 0));
+    }
+
+    #[test]
+    fn ambiguous_or_cancelled_pause_drain_never_clears_prior_incompleteness() {
+        for outcome in [MmapDrainProof::new(3, 5).unwrap().observe(-libc::EAGAIN, 1),
+                        Err(-libc::ECANCELED)] {
+            let mut music = MmapMusicProgress { exposed: true, ..Default::default() };
+            assert!(outcome.is_err());
+            music.finish_retirement(outcome.map(|_| ()));
+            assert!(!music.exposed && music.uncertain);
+            music.exposed = true;
+            music.finish_retirement(Ok(()));
+            assert!(!music.exposed && music.uncertain);
+        }
+    }
+
+    #[test]
+    fn pause_disallows_publication_after_an_owned_output_checkpoint() {
+        let fence = MmapIntakeFence::new();
+        let window = AudioByteWindow::with_capacity(8);
+        let mut music = MmapMusicProgress { received: 1, submitted: 1, ..Default::default() };
+        let checked_output = std::cell::Cell::new(false);
+        let result = complete_mmap_writer(&fence, &mut None, &mut music, &window, 8,
+            7, fence.word(), 5, &|| true, &|| { checked_output.set(true); false });
+        assert!(checked_output.get());
+        assert_eq!(result, Err(-libc::ECANCELED));
+        assert!(fence.take_result(7, fence.word(), 5).is_none());
+        assert!(!music.uncertain);
+    }
+
+    #[test]
+    fn pause_drain_budget_accounts_for_ring_without_exceeding_k3() {
+        assert_eq!(mmap_pause_drain_budget(4_800, 48_000), Duration::from_millis(200));
+        assert_eq!(mmap_pause_drain_budget(16_384, 1), MMAP_DRAIN_MAX);
+    }
+}
+
+#[cfg(test)]
+mod pi63a_receipt_tests {
+    use super::*;
+
+    fn mmap_owner() -> CompletionMmapOwner {
+        let fence = Arc::new(MmapIntakeFence::new());
+        let word = fence.word();
+        let eos = gst::Seqnum::next();
+        fence.pad_segment.store(word, Ordering::Release);
+        *fence.pad_eos.lock().unwrap() = Some((word, eos));
+        let revision = fence.completion_stamp(word).unwrap().1;
+        CompletionMmapOwner { fence, word, play: REM2N10G_PLAYING, eos, revision }
+    }
+
+    #[test]
+    fn epochs_and_control_invalidation_do_not_reuse_receipts() {
+        let mut delivery = CompletionDelivery::default();
+        delivery.publish(4, None);
+        assert_eq!(delivery.receipt.as_ref().unwrap().current_id(4, None), 1);
+        assert_eq!(delivery.receipt.as_ref().unwrap().current_id(5, None), 0);
+        delivery.invalidate();
+        assert!(delivery.receipt.is_none());
+        delivery.publish(4, None);
+        assert_eq!(delivery.receipt.as_ref().unwrap().current_id(4, None), 2);
+    }
+
+    #[test]
+    fn mmap_receipt_requires_the_exact_endpoint_and_play_token() {
+        let owner = mmap_owner();
+        let other = mmap_owner();
+        assert!(owner.is_current(&owner.fence, owner.play));
+        assert!(!owner.is_current(&other.fence, owner.play));
+        assert!(!owner.is_current(&owner.fence, owner.play + 4));
+    }
+
+    #[test]
+    fn mmap_receipt_rejects_flush_and_replaced_end_marker() {
+        let owner = mmap_owner();
+        *owner.fence.pad_eos.lock().unwrap() = Some((owner.word, gst::Seqnum::next()));
+        assert!(!owner.is_current(&owner.fence, owner.play));
+        *owner.fence.pad_eos.lock().unwrap() = Some((owner.word, owner.eos));
+        owner.fence.cut(MMAP_FENCE_FLUSHING, true);
+        assert!(!owner.is_current(&owner.fence, owner.play));
+    }
+
+    #[test]
+    fn producer_cuts_after_observation_deny_an_unclaimed_effect() {
+        for segment in [false, true] {
+            let owner = mmap_owner();
+            let (fence, word, eos) = (owner.fence.clone(), owner.word, owner.eos);
+            let sink = Some((&fence, owner.play));
+            let mut delivery = CompletionDelivery::default();
+            delivery.publish(4, Some(owner));
+            let receipt = delivery.receipt.as_mut().unwrap();
+            assert_eq!(receipt.current_id(4, sink), 1);
+            // Invoke the production pad mutation helpers from an independent
+            // thread. No Engine or Python serialization is used.
+            std::thread::scope(|scope| scope.spawn(|| {
+                if segment {
+                    fence.record_pad_segment(word);
+                    fence.record_pad_eos(word, eos);
+                } else {
+                    fence.cut(MMAP_FENCE_FLUSHING, true);
+                }
+            }).join().unwrap());
+            assert!(!receipt.claim(1, 4, sink, 0));
+            assert_eq!(receipt.claimed_effects, 0);
+        }
+    }
+
+    #[test]
+    fn separately_claimed_effects_survive_a_later_cut() {
+        let owner = mmap_owner();
+        let (fence, play) = (owner.fence.clone(), owner.play);
+        let other = mmap_owner();
+        let sink = Some((&fence, play));
+        let mut delivery = CompletionDelivery::default();
+        delivery.publish(4, Some(owner));
+        let receipt = delivery.receipt.as_mut().unwrap();
+        assert!(!receipt.claim(0, 4, sink, 0));
+        assert!(!receipt.claim(1, 5, sink, 0));
+        assert!(!receipt.claim(1, 4, Some((&other.fence, play)), 0));
+        assert!(!receipt.claim(1, 4, Some((&fence, play + 4)), 0));
+        assert!(receipt.claim(1, 4, sink, 0));
+        assert!(!receipt.claim(1, 4, sink, 0));
+        assert!(receipt.claim(1, 4, sink, 7));
+        assert!(!receipt.claim(1, 4, sink, 8));
+        fence.cut(MMAP_FENCE_CLOSED, false);
+        assert!(!receipt.claim(1, 4, sink, 1));
+        assert_eq!(receipt.claimed_effects, 0b1000_0001);
+    }
+
+    #[test]
+    fn non_mmap_effect_slots_are_receipt_scoped() {
+        let mut delivery = CompletionDelivery::default();
+        delivery.publish(4, None);
+        assert!(delivery.receipt.as_mut().unwrap().claim(1, 4, None, 0));
+        delivery.invalidate();
+        assert!(delivery.receipt.is_none());
+        delivery.publish(4, None);
+        let receipt = delivery.receipt.as_mut().unwrap();
+        assert!(!receipt.claim(1, 4, None, 0));
+        assert!(receipt.claim(2, 4, None, 0));
+    }
+
+    #[test]
+    fn exhausted_receipt_sequence_never_wraps() {
+        let mut delivery = CompletionDelivery { last_id: u64::MAX, receipt: None };
+        delivery.publish(4, None);
+        assert!(delivery.receipt.is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod e5_pipewire_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn zero_requires_an_observed_nonnegative_integer() {
+        assert_eq!(observed_pipewire_force_rate(Some(" 0 ")), Some(0));
+        assert_eq!(observed_pipewire_force_rate(Some("48000")), Some(48000));
+        for value in [None, Some(""), Some("-1"), Some("invalid")] {
+            assert_eq!(observed_pipewire_force_rate(value), None);
+        }
+    }
+
+    #[test]
+    fn deadline_denies_even_an_already_reported_done() {
+        let done = Cell::new(true);
+        let error = Cell::new(None);
+        assert!(wait_pipewire_sync(Instant::now(), &done, &error, |_| {
+            panic!("expired sync entered the loop")
+        }).is_err());
+    }
+
+    #[test]
+    fn sync_uses_remaining_budget_and_reports_core_errors() {
+        let done = Cell::new(false);
+        let error = Cell::new(None);
+        let deadline = Instant::now() + PIPEWIRE_METADATA_TIMEOUT;
+        assert!(wait_pipewire_sync(deadline, &done, &error, |remaining| {
+            assert!(remaining <= PIPEWIRE_METADATA_TIMEOUT);
+            done.set(true);
+            1
+        }).is_ok());
+        done.set(false);
+        assert!(wait_pipewire_sync(Instant::now() + PIPEWIRE_METADATA_TIMEOUT, &done, &error, |_| {
+            error.set(Some(-libc::EPIPE));
+            1
+        }).is_err());
+    }
 }

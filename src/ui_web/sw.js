@@ -28,6 +28,8 @@ function isControlRoute(pathname) {
 
 function isNetworkOnlyRoute(pathname) {
   return pathname === "/" ||
+    pathname === "/ui_web/tlr.js" ||
+    pathname === "/ui_web/tlr.css" ||
     pathname === "/ui_web/index.html" ||
     pathname === "/ui_web/srova.css" ||
     pathname === "/ui_web/ui.js";

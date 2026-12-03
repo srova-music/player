@@ -1,4 +1,5 @@
 import logging
+import math
 import sys
 import os
 import json
@@ -14,6 +15,7 @@ import signal
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _src_dir = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +27,7 @@ from gi.repository import GLib
 from core.logging import setup_logging
 from core.constants import PlayMode, AudioLatency, AlsaMmapRealtimePriority
 from app import app_init_runtime
+from _rust.audio import CheckedPositionStatus
 from local_library import LocalLibraryBusyError, LocalLibraryIndex, local_library_rebuild_running
 import network_music
 from network_root_state import add_exact_managed_root, remove_exact_managed_root
@@ -39,6 +42,12 @@ from services.spotify_runtime_components import (
 from services.spotify_secret_store import SpotifySecretStore
 from version_info import read_version_payload
 from update_info import read_update_payload
+from time_machine import TimeMachineStore, TimeMachineError, canonical_recording
+from time_machine_coordinator import Origin, PlaybackCoordinator, PlaybackTicket
+from time_machine_http import TimeMachineHTTPBridge, TimeMachineTransportHTTPBridge, TimeMachineRequestError
+from time_machine_eos import NativeEOSGate
+from time_machine_transport import TimeMachineTransportPlanner
+from time_machine_qualification import FullListenQualifier, POLL_INTERVAL_MS
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +132,7 @@ _RECOMMENDED_AUDIO_HAT_TOKENS = (
 
 PLAY_QUEUE = []
 QUEUE_INDEX = 0
+_QUEUE_EOS_SELECTION = None
 PLAY_QUEUE_PENDING_AFTER_CONTEXT = False
 
 LAST_STATE = None
@@ -140,7 +150,7 @@ IDLE_RELEASE_TIMER  = None   # timer thread to release DAC after pause inactivit
 PAUSED_PLAYBACK_POSITION = 0.0
 PAUSED_PLAYBACK_TRACK_ID = None
 PAUSED_PIPELINE_RELEASED = False
-QUEUE_OVERRUN_ADVANCE_GUARD = ""
+QUEUE_OVERRUN_OBSERVATION_GUARD = ""
 QUEUE_AUTO_ADVANCE_ARMED_KEY = ""
 QUEUE_AUTO_ADVANCE_DISARMED_BY_USER = False
 QUEUE_OVERRUN_DIAGNOSTIC_GUARD = ""
@@ -231,7 +241,1160 @@ INFINITE_PLAY_HISTORY = []
 
 # Protects queue globals from concurrent mutation by HTTP handler threads.
 _QUEUE_LOCK = threading.Lock()
+_QUEUE_SAVE_LOCK = threading.Lock()
+_QUEUE_SAVE_GENERATION = 0
 _INFINITE_PLAY_GENERATION_LOCK = threading.Lock()
+
+# V2.2 TM-ENG-3 staged integration: domain/HTTP, normal queue/TIDAL,
+# queued Qobuz, Local/CUE, successor and Radio fences are present in this DEV worktree.
+# TM-origin Local/CUE, TIDAL and Qobuz runners use the original shared player.
+# G14 HTTP transport controls are enabled in this isolated dev worktree only;
+# physical playback, frontend UI and installed runtime remain unaccepted.
+_TM_COORDINATOR = PlaybackCoordinator()
+_TM_EOS_GATE = NativeEOSGate(_TM_COORDINATOR)
+_TM_HTTP_LOCK = threading.Lock()
+_TM_HTTP_BRIDGE = None
+_TM_TRANSPORT_LOCK = threading.Lock()
+_TM_TRANSPORT_PLANNER = None
+_TM_TRANSPORT_HTTP_LOCK = threading.Lock()
+_TM_TRANSPORT_HTTP_BRIDGE = None
+_TM_FULL_LISTEN = FullListenQualifier()
+_TM_FULL_LISTEN_OWNER = None
+# FIFO persistence keeps A->B natural completions in playback order, even if
+# filesystem writes are temporarily slow. No worker starts before first use.
+_TM_FULL_LISTEN_STORE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="tm-full-listen-store"
+)
+
+
+
+def _tm_full_listen_matches(owner):
+    binding, rust = owner
+    return (
+        _TM_FULL_LISTEN_OWNER is owner
+        and _TM_EOS_GATE.snapshot() is binding
+        and getattr(binding.player, "_rust", None) is rust
+    )
+
+
+def _tm_full_listen_read(owner):
+    binding, rust = owner
+    player = binding.player
+    try:
+        with rust._call_lock:
+            result = rust.get_position_checked(binding.native_epoch)
+            if result.status is not CheckedPositionStatus.OK:
+                return result.status, None
+            sampled_at = time.monotonic()
+            return result.status, {
+                "native_epoch": result.media_epoch,
+                "position": result.position_seconds,
+                "duration": rust.get_duration(),
+                "playing": bool(rust.is_playing()),
+                "seek_serial": player._tm_seek_serial,
+                "error_serial": player._tm_error_serial,
+                "now": sampled_at,
+            }
+    except Exception:
+        return CheckedPositionStatus.CALL_FAILED, None
+
+
+def _tm_full_listen_admit(owner, status, sample):
+    """Called with the coordinator and the owner's bridge lock held."""
+    if _TM_FULL_LISTEN_OWNER is not owner:
+        return False
+
+    binding, rust = owner
+    ticket = binding.ticket
+    player = binding.player
+
+    if (not _tm_full_listen_matches(owner)
+            or rust.get_media_epoch() != binding.native_epoch):
+        _TM_FULL_LISTEN.invalidate(ticket)
+        return False
+
+    if status in (
+        CheckedPositionStatus.UNAVAILABLE,
+        CheckedPositionStatus.QUERY_FAILED,
+    ):
+        state = _TM_FULL_LISTEN.inspect()
+        return (
+            state.get("generation") == ticket.generation
+            and not state.get("rejected")
+            and not state.get("sealed")
+        )
+
+    if (status is not CheckedPositionStatus.OK
+            or sample is None
+            or sample["native_epoch"] != binding.native_epoch
+            or sample["seek_serial"] != player._tm_seek_serial
+            or sample["error_serial"] != player._tm_error_serial):
+        _TM_FULL_LISTEN.invalidate(ticket)
+        return False
+
+    return _TM_FULL_LISTEN.observe(ticket, **sample)
+
+
+
+def _tm_full_listen_arm(ticket, player, *, metadata, source, end=None):
+    """Arm qualification inside the committed native handover."""
+    global _TM_FULL_LISTEN_OWNER
+
+    if not isinstance(ticket, PlaybackTicket) or ticket.origin not in (
+        Origin.NORMAL, Origin.DIRECT
+    ):
+        return False
+
+    def rejected(reason):
+        logger.info(
+            "TM qualification arm refused: source=%s "
+            "origin=%s generation=%s reason=%s",
+            source, ticket.origin.value, ticket.generation, reason,
+        )
+        return False
+
+    try:
+        ident = canonical_recording(ticket.recording_id, metadata)
+        if ident["source"] != source:
+            return rejected("canonical_source_mismatch")
+
+        rust = player._rust
+        binding = _TM_EOS_GATE.snapshot()
+        if binding is None or binding.ticket != ticket or binding.player is not player:
+            return rejected("native_eos_binding_mismatch")
+        epoch = binding.native_epoch
+
+        meta = dict(metadata or {})
+        meta["source"] = source
+        cue = source == "local" and bool(int(meta.get("is_cue_track") or 0))
+        start = float(meta.get("cue_start_seconds") or 0.0) if cue else 0.0
+        cue_end = float(meta.get("cue_end_seconds") or 0.0) if cue else 0.0
+        if cue_end > start:
+            end = cue_end
+        elif cue and start > 0:
+            # Only native EOF can prove the end of this final CUE track.
+            end = None
+
+        with rust._call_lock:
+            if rust.get_media_epoch() != epoch:
+                return rejected("native_eos_binding_mismatch")
+            attempt = getattr(rust, "_tm_certificate_attempt", None)
+            if attempt is not None and attempt[0] == epoch:
+                return rejected("native_completion_already_observed")
+            if not _TM_FULL_LISTEN.arm(
+                ticket, native_epoch=epoch, source=source, metadata=meta,
+                start=start, end=end,
+                seek_serial=player._tm_seek_serial,
+                error_serial=player._tm_error_serial,
+                cue_pending=bool(cue and start > 0), cue_track=cue,
+                cue_boundary_known=bool(cue and cue_end > start),
+                precise_end=bool(cue and cue_end > start) or source == "qobuz",
+            ):
+                return rejected("qualifier_arm_refused")
+
+            owner = (binding, rust)
+            _TM_FULL_LISTEN_OWNER = owner
+            first_status, first_sample = _tm_full_listen_read(owner)
+            keep_polling = _tm_full_listen_admit(
+                owner, first_status, first_sample,
+            )
+
+        tidal_last_accepted = (
+            first_sample if source == "tidal" and keep_polling else None
+        )
+
+        def tick():
+            nonlocal tidal_last_accepted
+
+            if (_TM_FULL_LISTEN_OWNER is not owner
+                    or not _TM_COORDINATOR.is_current(ticket)):
+                return False
+
+            status, sample = _tm_full_listen_read(owner)
+            keep = False
+
+            def admit():
+                nonlocal keep
+                with rust._call_lock:
+                    keep = _tm_full_listen_admit(owner, status, sample)
+
+            if not _TM_COORDINATOR.run_if_current(ticket, admit):
+                return False
+
+            try:
+                if _TM_FULL_LISTEN_OWNER is not owner:
+                    return False
+                if source == "tidal" and keep and sample is not None:
+                    tidal_last_accepted = sample
+                if not keep:
+                    detail = _TM_FULL_LISTEN.inspect()
+                    if (source == "tidal" and sample is not None
+                            and tidal_last_accepted is not None
+                            and detail.get("generation") == ticket.generation
+                            and detail.get("rejected") == "media_position_jump"
+                            and detail.get("last_position") is not None
+                            and abs(tidal_last_accepted["position"]
+                                    - detail["last_position"]) < 0.000001):
+                        previous_pos = tidal_last_accepted["position"]
+                        position = sample["position"]
+                        logger.info(
+                            "TM tidal native position jump: "
+                            "generation=%s native_epoch=%s "
+                            "last_position_s=%.9f observed_position_s=%.9f "
+                            "position_delta_s=%.9f monotonic_dt_s=%.9f "
+                            "playing=%s seek_serial=%s error_serial=%s",
+                            ticket.generation, sample["native_epoch"],
+                            previous_pos, position, position - previous_pos,
+                            sample["now"] - tidal_last_accepted["now"],
+                            sample["playing"], sample["seek_serial"],
+                            sample["error_serial"],
+                        )
+                    logger.info(
+                        "TM observation stopped: generation=%s "
+                        "origin=%s started=%s ready=%s "
+                        "samples=%s rejected=%s last_position=%s end=%s",
+                        ticket.generation, ticket.origin.value,
+                        detail.get("started"), detail.get("ready"),
+                        detail.get("samples"), detail.get("rejected"),
+                        detail.get("last_position"), detail.get("end"),
+                    )
+            except Exception:
+                logger.debug("TM observation diagnostic unavailable")
+            return keep
+
+        if keep_polling:
+            GLib.timeout_add(POLL_INTERVAL_MS, tick)
+
+        logger.info(
+            "TM qualification armed: source=%s "
+            "origin=%s generation=%s native_epoch=%s",
+            source, ticket.origin.value, ticket.generation, epoch,
+        )
+        return True
+    except (ValueError, TypeError, AttributeError, TimeMachineError) as exc:
+        return rejected("validation_" + type(exc).__name__)
+    except Exception as exc:
+        logger.warning(
+            "TM qualification start not armed: %s", type(exc).__name__,
+        )
+        return False
+
+
+
+
+
+def _tm_full_listen_cue_ready(ticket, player, *, cue_token):
+    """Authorize the internal CUE transition and try its first position."""
+    observed = False
+
+    def ready():
+        nonlocal observed
+        if int(cue_token) != int(LOCAL_CUE_BOUNDARY_TOKEN):
+            return
+
+        owner = _TM_FULL_LISTEN_OWNER
+        if owner is None:
+            return
+
+        binding, rust = owner
+        if binding.ticket != ticket or binding.player is not player:
+            return
+
+        with rust._call_lock:
+            if (not _tm_full_listen_matches(owner)
+                    or rust.get_media_epoch() != binding.native_epoch):
+                _TM_FULL_LISTEN.invalidate(ticket)
+                return
+            if _TM_FULL_LISTEN.inspect().get("rejected"):
+                return
+            if not _TM_FULL_LISTEN.cue_ready(
+                ticket, native_epoch=binding.native_epoch,
+                seek_serial=player._tm_seek_serial,
+                error_serial=player._tm_error_serial,
+            ):
+                return
+
+            status, sample = _tm_full_listen_read(owner)
+            keep = _tm_full_listen_admit(owner, status, sample)
+            observed = keep and sample is not None
+
+    _TM_COORDINATOR.run_if_current(ticket, ready)
+    return observed
+
+
+
+
+def _tm_full_listen_complete(ticket, *, player, boundary, expected_epoch, _receipt=None):
+    """Seal under the authenticated terminal caller's coordinator guard."""
+    owner = _TM_FULL_LISTEN_OWNER
+    if owner is None:
+        return False
+
+    binding, rust = owner
+    if (binding.ticket != ticket or binding.player is not player
+            or binding.native_epoch != expected_epoch):
+        return False
+
+    native = boundary == "native_eos"
+    admission = None
+
+    def admit_certificate():
+        nonlocal admission
+        admission = _receipt.claim(player, "certificate") is True
+        return admission
+
+    if not _TM_COORDINATOR.is_current(ticket):
+        return False
+    try:
+        with rust._call_lock:
+            if (getattr(APP_INSTANCE, "player", None) is not player
+                    or not _tm_full_listen_matches(owner)
+                    or rust.get_media_epoch() != expected_epoch):
+                return False
+            attempt = getattr(rust, "_tm_certificate_attempt", None)
+            scoped = getattr(player, "_tm_completion_receipt", None)
+            if native:
+                if (_receipt is None or scoped is not _receipt or _receipt.core is not rust
+                        or _receipt.epoch != expected_epoch or _receipt.after_stop is not None
+                        or type(_receipt.receipt_id) is not int or _receipt.receipt_id <= 0
+                        or (attempt is not None and
+                            (attempt[0] == expected_epoch or _receipt.receipt_id <= attempt[1]))):
+                    return False
+                # An observed terminal attempt cannot be retried after a denied,
+                # ambiguous or already committed admission, even after re-arm.
+                rust._tm_certificate_attempt = (expected_epoch, _receipt.receipt_id)
+                if not _receipt.current(player):
+                    logger.info("TM certificate receipt unavailable: generation=%s", ticket.generation)
+                    return False
+            elif scoped is not None or (attempt is not None and attempt[0] == expected_epoch):
+                return False
+
+            certificate = _TM_FULL_LISTEN.complete(
+                ticket, native_epoch=expected_epoch,
+                boundary=boundary, now=time.monotonic(),
+                seek_serial=player._tm_seek_serial,
+                error_serial=player._tm_error_serial,
+                admit=admit_certificate if native else None,
+            )
+    except Exception as exc:
+        logger.warning("TM certificate completion failed: %s", type(exc).__name__)
+        return False
+
+    if native and admission is False:
+        logger.info("TM certificate authorization denied: generation=%s", ticket.generation)
+        return False
+
+    if certificate is None:
+        try:
+            evidence = _TM_FULL_LISTEN.inspect()
+            logger.info(
+                "TM completion not certified: generation=%s "
+                "origin=%s boundary=%s armed=%s "
+                "started=%s ready=%s samples=%s "
+                "rejected=%s sealed=%s "
+                "last_position=%s end=%s",
+                ticket.generation,
+                ticket.origin.value,
+                boundary,
+                evidence.get("armed"),
+                evidence.get("started"),
+                evidence.get("ready"),
+                evidence.get("samples"),
+                evidence.get("rejected"),
+                evidence.get("sealed"),
+                evidence.get("last_position"),
+                evidence.get("end"),
+            )
+        except Exception:
+            logger.debug(
+                "TM completion diagnostic unavailable"
+            )
+        return False
+
+    def persist(verified=certificate):
+        try:
+            result = _time_machine_http_bridge().store.record_verified_completion(
+                verified.ticket.recording_id, verified.metadata,
+                origin="normal", playback_generation=verified.ticket.generation,
+                full_natural_completion_verified=True,
+            )
+            logger.info("TM verified listen completion: outcome=%s source=%s generation=%s",
+                        result.get("outcome"), verified.source, verified.ticket.generation)
+        except Exception as exc:
+            logger.warning("TM completion persistence unavailable: %s", type(exc).__name__)
+
+    # A single non-daemon executor serializes and drains durable collection
+    # commits on normal interpreter shutdown, without blocking DAC/EOS routing.
+    try:
+        _TM_FULL_LISTEN_STORE_EXECUTOR.submit(persist)
+    except RuntimeError as exc:
+        # Interpreter shutdown must never prevent an authenticated EOS from
+        # advancing the shared player or releasing its existing DAC owner.
+        logger.warning("TM completion store worker unavailable: %s", type(exc).__name__)
+        return False
+    return True
+
+
+def _time_machine_http_bridge():
+    """Lazy service-user storage setup: no TM I/O during normal startup.
+
+    Tests must supply a TimeMachineStore with an isolated temporary path, never
+    call this service default against /var/lib/srova or the service HOME.
+    """
+    global _TM_HTTP_BRIDGE
+    with _TM_HTTP_LOCK:
+        if _TM_HTTP_BRIDGE is None:
+            _TM_HTTP_BRIDGE = TimeMachineHTTPBridge(
+                TimeMachineStore(),
+                _TM_COORDINATOR,
+                _tm_schedule_removed_entry_stop,
+            )
+        return _TM_HTTP_BRIDGE
+
+
+def _tm_schedule_removed_entry_stop():
+    """Finish an owning TM collection removal on GLib, never on HTTP thread.
+
+    PlaybackCoordinator.mutate_tm already validated confirmation/revision,
+    changed the collection, and retired the owning generation under its lock.
+    Capture that retirement generation synchronously and schedule the physical
+    audio stop. A newer NORMAL/RADIO/DIRECT/TM admission must win over this
+    delayed callback; no entry deletion may advance to a successor.
+    """
+    snapshot = _TM_COORDINATOR.snapshot()
+    retired = snapshot.get("playback_generation")
+    if (type(retired) is not int
+            or snapshot.get("playback_origin") != Origin.IDLE.value
+            or snapshot.get("phase") != "idle"):
+        return False
+
+    def stop_on_media_loop(expected=retired):
+        def stop_effect():
+            reason = "Time Machine owning active entry removed"
+            _cancel_idle_release()
+            # A provider cleanup failure must never skip the shared-player
+            # Stop after the destructive collection mutation has committed.
+            for invalidate in (_invalidate_tidal_stream_resolution,
+                               _invalidate_qobuz_playback):
+                try:
+                    invalidate(reason)
+                except Exception as exc:
+                    logger.warning("TM removed-entry provider cleanup failed: %s", type(exc).__name__)
+            # Pass the retired epoch directly into finalization. Never create
+            # even a transient unbound idle-release timer on this path.
+            _finalize_end_of_queue_playback(reason, _tm_idle_generation=expected)
+        try:
+            _TM_COORDINATOR.run_if_idle_generation(expected, stop_effect)
+        except Exception as exc:
+            logger.warning("TM removed-entry media stop failed: %s", type(exc).__name__)
+        return False
+
+    GLib.idle_add(stop_on_media_loop)
+    return True
+
+
+def _time_machine_transport_planner():
+    """Shared-player TM planner; HTTP work is always deferred to GLib.
+
+    The same HTTP collection store and coordinator own the planner. Original
+    Local/CUE, TIDAL and Qobuz runners remain the only audio ingress.
+    """
+    global _TM_TRANSPORT_PLANNER
+    with _TM_TRANSPORT_LOCK:
+        if _TM_TRANSPORT_PLANNER is None:
+            bridge = _time_machine_http_bridge()
+            _TM_TRANSPORT_PLANNER = TimeMachineTransportPlanner(
+                bridge.store, _TM_COORDINATOR, _tm_request_original_source,
+                # The coordinator retires its generation BEFORE Stop effect.
+                # Bind DAC idle release to that retirement, never to an unbound timer.
+                lambda **options: _finalize_end_of_queue_playback(
+                    "Time Machine playback settled",
+                    _tm_idle_generation=_TM_COORDINATOR.snapshot()["playback_generation"],
+                    **options,
+                ),
+            )
+        return _TM_TRANSPORT_PLANNER
+
+
+
+def _tm_http_transport_schedule(operation, generation, entry_id, revision, position, ticket):
+    """HTTP schedules only; all store selection and media effects run on GLib.
+
+    Selection uses an atomic coordinator-generation + collection-revision
+    claim INSIDE planner.select. Two HTTP requests with the same observed
+    generation cannot both start different recordings. Every other action
+    carries its immutable originating ticket into the media loop.
+    """
+    if type(generation) is not int or generation < 0:
+        return False
+    if operation == "play":
+        def run_play():
+            try:
+                _time_machine_transport_planner().select(
+                    entry_id, expected_revision=revision,
+                    expected_generation=generation,
+                )
+            except Exception as exc:
+                logger.warning("TM HTTP selection rejected: %s", type(exc).__name__)
+            return False
+        return bool(GLib.idle_add(run_play))
+
+    if (ticket is None or ticket.origin != Origin.TIME_MACHINE
+            or ticket.generation != generation):
+        return False
+
+    def run_control(expected=ticket, action=operation, seconds=position):
+        if not _TM_COORDINATOR.is_current(expected):
+            return False
+        try:
+            if action in ("next", "previous"):
+                # The HTTP control is already on GLib. The planner performs
+                # its own generation check; no second idle is required.
+                direction = 1 if action == "next" else -1
+                result = _time_machine_transport_planner().advance(
+                    expected, direction=direction
+                )
+                outcome = (
+                    result.get("outcome")
+                    if isinstance(result, dict) else "invalid_result"
+                )
+                logger.info(
+                    "TM HTTP advance executed: generation=%s "
+                    "direction=%s outcome=%s",
+                    expected.generation, direction, outcome,
+                )
+            elif action == "stop":
+                # Already executing on GLib. Do not enqueue a second idle
+                # callback; the planner retains the generation/owner fence.
+                stopped = _time_machine_transport_planner().stop(expected)
+                logger.info(
+                    "TM HTTP stop executed: generation=%s stopped=%s",
+                    expected.generation, bool(stopped),
+                )
+            elif action == "pause":
+                _tm_schedule_transport_pause(
+                    expected, _already_on_glib=True
+                )
+            elif action == "resume":
+                _tm_schedule_transport_resume(
+                    expected, _already_on_glib=True
+                )
+            elif action == "seek":
+                _tm_schedule_transport_seek(expected, seconds)
+        except Exception as exc:
+            logger.warning("TM HTTP transport rejected: %s", type(exc).__name__)
+        return False
+
+    return bool(GLib.idle_add(run_control))
+
+
+def _time_machine_transport_http_bridge():
+    """Single HTTP adapter; no new audio player and no HTTP-thread DAC work."""
+    global _TM_TRANSPORT_HTTP_BRIDGE
+    with _TM_TRANSPORT_HTTP_LOCK:
+        if _TM_TRANSPORT_HTTP_BRIDGE is None:
+            transport = _time_machine_transport_planner()
+            _TM_TRANSPORT_HTTP_BRIDGE = TimeMachineTransportHTTPBridge(
+                transport.store, _TM_COORDINATOR, transport,
+                _tm_http_transport_schedule,
+            )
+        return _TM_TRANSPORT_HTTP_BRIDGE
+
+
+def _tm_schedule_transport_advance(ticket, direction):
+    """Schedule a TM successor on GLib, retaining the requesting generation.
+
+    HTTP threads cannot run provider or player work. The planner validates the
+    immutable ticket again on the media loop; a later Normal/Radio/Direct
+    request therefore cannot be displaced by an old browser button click.
+    """
+    if (not isinstance(ticket, PlaybackTicket)
+            or ticket.origin != Origin.TIME_MACHINE
+            or direction not in (-1, 1)
+            or not _TM_COORDINATOR.is_current(ticket)):
+        return {"result": "stale", "source": "time_machine"}
+
+    def run(expected=ticket, delta=direction):
+        if _TM_COORDINATOR.is_current(expected):
+            _time_machine_transport_planner().advance(expected, direction=delta)
+        return False
+
+    GLib.idle_add(run)
+    return {"result": "next" if direction == 1 else "prev",
+            "source": "time_machine", "scheduled": True,
+            "playback_generation": ticket.generation}
+
+
+def _tm_schedule_transport_stop(ticket):
+    """Private TM Stop: never stop a newer source or the inactive queue."""
+    if (not isinstance(ticket, PlaybackTicket)
+            or ticket.origin != Origin.TIME_MACHINE
+            or not _TM_COORDINATOR.is_current(ticket)):
+        return {"result": "stale", "source": "time_machine"}
+
+    def run(expected=ticket):
+        if _TM_COORDINATOR.is_current(expected):
+            _time_machine_transport_planner().stop(expected)
+        return False
+
+    GLib.idle_add(run)
+    return {"result": "stopping", "source": "time_machine",
+            "scheduled": True, "playback_generation": ticket.generation}
+
+
+def _tm_authoritative_status_context(player):
+    """Project private TM playback truth, not the inactive normal queue.
+
+    A pending original-source resolution is not evidence of played audio.
+    Only a matching planner *committed* generation may report a valid track.
+    This helper performs no network activity, audio action or new store setup.
+    A null return tells legacy status to use its unchanged source rules.
+    """
+    ticket = _TM_COORDINATOR.current_ticket()
+    if ticket is None or ticket.origin != Origin.TIME_MACHINE:
+        return None
+    planner = _TM_TRANSPORT_PLANNER
+    if planner is None:
+        return {"playback_state": "loading", "current_track_valid": False,
+                "source": None, "current_track_id": None, "context": {}}
+    try:
+        snapshot = planner.snapshot()
+        entry = planner.store.resolve(ticket.entry_id)
+    except Exception as exc:
+        logger.warning("TM status unavailable: %s", type(exc).__name__)
+        entry, snapshot = None, {}
+    if not _TM_COORDINATOR.is_current(ticket):
+        # Handover while reading storage: never project an obsolete selection.
+        return {"playback_state": "loading", "current_track_valid": False,
+                "source": None, "current_track_id": None, "context": {}}
+    if (not isinstance(entry, dict)
+            or entry.get("recording_id") != ticket.recording_id
+            or entry.get("entry_id") != ticket.entry_id
+            or snapshot.get("playback_generation") != ticket.generation):
+        return {"playback_state": "loading", "current_track_valid": False,
+                "source": None, "current_track_id": None, "context": {}}
+    committed = (snapshot.get("committed_generation") == ticket.generation
+                 and snapshot.get("pending_generation") == ticket.generation)
+    source = entry.get("source")
+    meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    # Prefer the existing audio context once it describes this exact TM
+    # recording; no lookup in PLAY_QUEUE or QUEUE_INDEX is permitted here.
+    active_context = (LOCAL_PLAYBACK_CONTEXT if source == "local"
+                      and _is_local_playback_context() else CURRENT_CONTEXT)
+    if (not isinstance(active_context, dict)
+            or str(active_context.get("track_id") or "") != ticket.recording_id
+            or active_context.get("context_id") != ticket.entry_id
+            or active_context.get("context_type") != "time_machine"):
+        active_context = {}
+    context = {
+        "track_id": ticket.recording_id,
+        "title": active_context.get("title") or meta.get("title") or "",
+        "artist": active_context.get("artist") or meta.get("artist") or "",
+        "artist_id": active_context.get("artist_id") or "",
+        "album": active_context.get("album") or meta.get("album") or "",
+        "album_id": active_context.get("album_id") or "",
+        "cover": active_context.get("cover") or meta.get("cover")
+                 or meta.get("artwork_url") or "",
+        "duration": active_context.get("duration") or meta.get("duration") or 0,
+        "is_cue_track": (active_context.get("is_cue_track")
+                         or bool(meta.get("cue_path") or meta.get("cue_track_number"))
+                         or 0),
+        "cue_start_seconds": active_context.get("cue_start_seconds") or meta.get("cue_start_seconds") or 0,
+        "cue_end_seconds": active_context.get("cue_end_seconds") or meta.get("cue_end_seconds") or 0,
+        "cue_track_index": active_context.get("cue_track_index") or meta.get("cue_track_index") or 0,
+        "context_type": "time_machine",
+        "context_title": "The Listening Room",
+        "context_id": ticket.entry_id,
+    }
+    if not committed:
+        return {"playback_state": "loading", "current_track_valid": False,
+                "source": source, "current_track_id": ticket.recording_id,
+                "context": context}
+    try:
+        playing = bool(player.is_playing()) if player is not None else False
+    except Exception:
+        playing = False
+    return {"playback_state": "playing" if playing else "paused",
+            "current_track_valid": True, "source": source,
+            "current_track_id": ticket.recording_id, "context": context}
+
+
+def _tm_control_committed(ticket):
+    """Validate TM ticket against the planner's *committed* player handover."""
+    if (not isinstance(ticket, PlaybackTicket)
+            or ticket.origin != Origin.TIME_MACHINE
+            or not _TM_COORDINATOR.is_current(ticket)):
+        return False
+    planner = _TM_TRANSPORT_PLANNER
+    if planner is None:
+        return False
+    try:
+        snap = planner.snapshot()
+    except Exception:
+        return False
+    return (snap.get("playback_origin") == Origin.TIME_MACHINE.value
+            and snap.get("playback_generation") == ticket.generation
+            and snap.get("pending_generation") == ticket.generation
+            and snap.get("committed_generation") == ticket.generation
+            and _TM_COORDINATOR.is_current(ticket))
+
+
+def _tm_schedule_transport_pause(ticket, *, _already_on_glib=False):
+    """Private, committed-only pause on GLib; never alter the normal queue."""
+    if not _tm_control_committed(ticket):
+        return {"result": "stale", "source": "time_machine"}
+
+    def run(expected=ticket):
+        global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+        if not _tm_control_committed(expected):
+            return False
+        player = APP_INSTANCE.player if APP_INSTANCE is not None else None
+        if player is None:
+            return False
+        def pause_effect():
+            global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+            if _TM_COORDINATOR.snapshot().get("phase") == "paused":
+                return
+            try:
+                position = _player_position_seconds(player)
+                player.pause()
+            except Exception as exc:
+                logger.warning("TM pause rejected: %s", type(exc).__name__)
+                return
+            PAUSED_PLAYBACK_POSITION = position
+            PAUSED_PLAYBACK_TRACK_ID = expected.recording_id
+            _TM_COORDINATOR.set_paused_if_current(expected, True)
+            _schedule_idle_release(5, _tm_ticket=expected)
+            cancel_scrobble()
+        _TM_COORDINATOR.run_if_current(expected, pause_effect)
+        return False
+
+    if _already_on_glib:
+        # The caller is already running on the SROVA GLib media loop.
+        run()
+    else:
+        # Preserve deferred execution for direct/non-GLib callers.
+        GLib.idle_add(run)
+    return {"result": "pausing", "source": "time_machine",
+            "scheduled": True, "playback_generation": ticket.generation}
+
+
+def _tm_schedule_transport_resume(ticket, *, _already_on_glib=False):
+    """Private resume. Released DAC reselects the *same original*, not queue."""
+    if not _tm_control_committed(ticket):
+        return {"result": "stale", "source": "time_machine"}
+
+    def run(expected=ticket):
+        global PAUSED_PIPELINE_RELEASED
+        if (not _tm_control_committed(expected)
+                or _TM_COORDINATOR.snapshot().get("phase") != "paused"):
+            return False
+        player = APP_INSTANCE.player if APP_INSTANCE is not None else None
+        if player is None:
+            return False
+        if PAUSED_PIPELINE_RELEASED:
+            # The old pipeline was stopped by the DAC idle-release routine.
+            # Selection creates a NEW TM generation and preserves the original
+            # entry ID and stored recording, with no queue lookup or seek.
+            _cancel_idle_release()
+            if _TM_COORDINATOR.is_current(expected):
+                try:
+                    _time_machine_transport_planner().select(expected.entry_id)
+                except Exception as exc:
+                    logger.warning("TM released resume unavailable: %s", type(exc).__name__)
+            return False
+        try:
+            _require_audio_output_for_playback("time machine resume")
+        except AudioOutputUnavailable:
+            return False
+        if not _tm_control_committed(expected):
+            return False
+        def resume_effect():
+            global PAUSED_PIPELINE_RELEASED
+            if _TM_COORDINATOR.snapshot().get("phase") != "paused":
+                return
+            try:
+                player.play()
+            except Exception as exc:
+                logger.warning("TM resume rejected: %s", type(exc).__name__)
+                return
+            _TM_COORDINATOR.set_paused_if_current(expected, False)
+            PAUSED_PIPELINE_RELEASED = False
+            _cancel_idle_release()
+        _TM_COORDINATOR.run_if_current(expected, resume_effect)
+        return False
+
+    if _already_on_glib:
+        # The caller is already running on the SROVA GLib media loop.
+        run()
+    else:
+        # Preserve deferred execution for direct/non-GLib callers.
+        GLib.idle_add(run)
+    return {"result": "resuming", "source": "time_machine",
+            "scheduled": True, "playback_generation": ticket.generation}
+
+
+def _tm_schedule_transport_seek(ticket, position):
+    """Private TM seek while paused. Playing mmap seeks remain fail-closed.
+
+    The existing Local CUE virtual-track rule is unchanged: no manual seek.
+    A released pipeline must be restarted by selecting the original before
+    any further seek, rather than sending commands to a stopped Rust engine.
+    """
+    if not _tm_control_committed(ticket):
+        return {"result": "stale", "source": "time_machine"}
+    try:
+        if type(position) is bool:
+            raise ValueError("boolean_position")
+        target = float(position)
+    except (ValueError, TypeError, OverflowError):
+        return {"result": "unsupported", "reason": "invalid_position", "source": "time_machine"}
+    if not math.isfinite(target) or target < 0:
+        return {"result": "unsupported", "reason": "invalid_position", "source": "time_machine"}
+    player = APP_INSTANCE.player if APP_INSTANCE is not None else None
+    status = _tm_authoritative_status_context(player)
+    if not isinstance(status, dict) or not status.get("current_track_valid"):
+        return {"result": "unsupported", "reason": "tm_not_committed", "source": "time_machine"}
+    context = status.get("context") or {}
+    if status.get("source") == "local" and bool(context.get("is_cue_track")):
+        return {"result": "unsupported", "reason": "seek_unsupported_for_local_cue", "source": "time_machine"}
+    try:
+        duration = float(context.get("duration") or 0)
+    except (ValueError, TypeError, OverflowError):
+        duration = 0.0
+    if not math.isfinite(duration) or duration <= 0:
+        return {"result": "unsupported", "reason": "no_seekable_duration", "source": "time_machine"}
+    if _TM_COORDINATOR.snapshot().get("phase") != "paused":
+        return {"result": "unsupported", "reason": "tm_playing_seek_pending_mmap_validation", "source": "time_machine"}
+    target = min(target, duration)
+
+    def run(expected=ticket, seconds=target):
+        global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+        if not _tm_control_committed(expected):
+            return False
+        def seek_effect():
+            global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+            if (_TM_COORDINATOR.snapshot().get("phase") != "paused"
+                    or PAUSED_PIPELINE_RELEASED):
+                return
+            try:
+                result = player.seek(seconds)
+                if result is False:
+                    return
+            except Exception as exc:
+                logger.warning("TM paused seek failed: %s", type(exc).__name__)
+                return
+            PAUSED_PLAYBACK_POSITION = seconds
+            PAUSED_PLAYBACK_TRACK_ID = expected.recording_id
+            _set_playback_clock_position(seconds)
+        _TM_COORDINATOR.run_if_current(expected, seek_effect)
+        return False
+
+    GLib.idle_add(run)
+    return {"result": "seeking", "source": "time_machine",
+            "scheduled": True, "position": target,
+            "playback_generation": ticket.generation}
+
+def _tm_request_original_source(request, commit):
+    """Privately dispatch exact-source TM requests without mutating Play Queue.
+
+    Provider selection is not yet a public endpoint. Unknown source runners
+    cannot be interpreted as confirmed original-recording unavailability.
+    """
+    ticket = getattr(request, "ticket", None)
+    if (getattr(ticket, "origin", None) != Origin.TIME_MACHINE
+            or getattr(ticket, "entry_id", None) != getattr(request, "entry_id", None)
+            or getattr(ticket, "recording_id", None) != getattr(request, "recording_id", None)):
+        return "unavailable"
+    if request.source == "local" and str(request.recording_id).startswith("local:"):
+        GLib.idle_add(lambda req=request: _tm_resolve_original_local(req))
+        return "pending"
+    if (request.source == "tidal"
+            and request.recording_id
+            and ":" not in str(request.recording_id)):
+        GLib.idle_add(lambda req=request: _tm_resolve_original_tidal(req))
+        return "pending"
+    if request.source == "qobuz":
+        rid = request.recording_id
+        if (isinstance(rid, str) and rid.startswith("qobuz:")
+                and rid[6:].isascii() and rid[6:].isdigit()
+                and int(rid[6:]) > 0):
+            GLib.idle_add(lambda req=request: _tm_resolve_original_qobuz(req))
+            return "pending"
+    return "unavailable"
+
+
+def _tm_resolve_original_qobuz(request):
+    """Private TM Qobuz admission via the existing Q4/Q10B source resolver.
+
+    No normal queue or Q4 direct-proof ticket is claimed. The original
+    qobuz:<native-id> is the sole resolution identity. The canonical TM
+    metadata schema does not persist a Qobuz format_id; use the accepted Q4
+    default 27 rather than inferring quality or substituting another edition.
+    """
+    ticket = request.ticket
+    rid = request.recording_id
+    if (ticket.origin != Origin.TIME_MACHINE
+            or ticket.entry_id != request.entry_id
+            or ticket.recording_id != rid
+            or request.source != "qobuz"
+            or not isinstance(rid, str)
+            or not rid.startswith("qobuz:")
+            or not rid[6:].isascii() or not rid[6:].isdigit()
+            or int(rid[6:]) <= 0
+            or not _TM_COORDINATOR.is_current(ticket)):
+        return False
+    context = {
+        "_tm_generation_required": True,
+        "_tm_ticket": ticket,
+        "_tm_original_request": request,
+        "meta": dict(request.metadata or {}),
+    }
+    try:
+        result = _qobuz_test_play_payload(
+            {"track_id": rid[6:], "format_id": 27},
+            _queue_context=context,
+        )
+    except Exception as exc:
+        logger.warning("TM Qobuz source admission failed: %s", type(exc).__name__)
+        _tm_qobuz_settle_unavailable(context)
+        return False
+    if not isinstance(result, dict) or not result.get("ok"):
+        _tm_qobuz_settle_unavailable(context)
+    return False
+
+
+def _tm_qobuz_settle_unavailable(queue_context):
+    """Settle only the TM request that encountered a genuine provider error.
+
+    Called by the Q4 resolver on GLib, never while holding its provider
+    locks. Deferred planner entry protects planner -> coordinator lock order
+    and ensures a subsequent source cannot be stopped by a stale failure.
+    """
+    request = (queue_context or {}).get("_tm_original_request") if isinstance(queue_context, dict) else None
+    ticket = getattr(request, "ticket", None)
+    if (ticket is None or ticket.origin != Origin.TIME_MACHINE
+            or not _TM_COORDINATOR.is_current(ticket)):
+        return False
+    GLib.idle_add(lambda expected=ticket: (
+        _time_machine_transport_planner().complete_unavailable(expected), False
+    )[1])
+    return False
+
+
+def _tm_resolve_original_tidal(request, _audio_ready=False):
+    """Start TIDAL's existing resolver for the original ID, never the queue.
+
+    The GLib request retains the planner ticket across a DAC-open delay.
+    Network resolution occurs on a worker; neither state nor the shared player
+    is touched by its completion until a generation-checked GLib handover.
+    """
+    ticket = request.ticket
+    if (ticket.origin != Origin.TIME_MACHINE
+            or ticket.entry_id != request.entry_id
+            or ticket.recording_id != request.recording_id
+            or request.source != "tidal"
+            or not _TM_COORDINATOR.is_current(ticket)):
+        return False
+
+    try:
+        if not _audio_ready:
+            ready = []
+            if not _TM_COORDINATOR.run_if_current(
+                    ticket, lambda: ready.append(
+                        _ensure_audio_output_for_playback("time-machine-tidal")
+                    )):
+                return False
+            if ready[0]:
+                GLib.timeout_add(
+                    1500,
+                    lambda req=request: _tm_resolve_original_tidal(
+                        req, _audio_ready=True
+                    ),
+                )
+                return False
+        else:
+            if not _TM_COORDINATOR.run_if_current(
+                    ticket, lambda: _require_audio_output_for_playback(
+                        "time-machine-tidal"
+                    )):
+                return False
+    except AudioOutputUnavailable:
+        _time_machine_transport_planner().complete_unavailable(ticket)
+        return False
+    except Exception as exc:
+        logger.warning("TM TIDAL audio preparation failed: %s", type(exc).__name__)
+        _time_machine_transport_planner().complete_unavailable(ticket)
+        return False
+
+    # This is deliberately not _begin_tidal_stream_resolution: that token is
+    # indexed into PLAY_QUEUE and would conflate the inactive normal queue.
+    def resolve():
+        track = uri = None
+        stream_quality = (None, None)
+        error = None
+        try:
+            backend = APP_INSTANCE.backend
+            track = backend.session.track(request.recording_id)
+            uri = backend.get_stream_url(track)
+            if not uri or not isinstance(uri, str):
+                raise ValueError("no_original_tidal_stream")
+            stream_quality = (
+                getattr(backend, "_last_stream_bit_depth", None),
+                getattr(backend, "_last_stream_sample_rate", None),
+            )
+        except Exception as exc:
+            error = type(exc).__name__
+        GLib.idle_add(lambda req=request, tr=track, url=uri, quality=stream_quality,
+                      err=error: _tm_complete_original_tidal(req, tr, url, quality, err))
+
+    if _TM_COORDINATOR.run_if_current(
+            ticket, lambda: threading.Thread(
+                target=resolve, name=f"srova-tm-tidal-{ticket.generation}",
+                daemon=True,
+            ).start()):
+        return False
+    return False
+
+
+def _tm_complete_original_tidal(request, track, uri, quality, error):
+    """Commit exact TIDAL original into SROVA's existing player on GLib.
+
+    This is a separate TM handover, not a call to play_queue_index; the latter
+    changes QUEUE_INDEX and enforces normal-queue identity by design.
+    """
+    global PLAYBACK_START_TIME, PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+    global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA, _RADIO_SCROBBLE_CURRENT_KEY
+    ticket = request.ticket
+    if (ticket.origin != Origin.TIME_MACHINE
+            or ticket.entry_id != request.entry_id
+            or ticket.recording_id != request.recording_id
+            or request.source != "tidal"
+            or not _TM_COORDINATOR.is_current(ticket)):
+        return False
+    if error or track is None or not isinstance(uri, str) or not uri.strip():
+        logger.info("TM original TIDAL stream unavailable: error=%s", error or "empty")
+        _time_machine_transport_planner().complete_unavailable(ticket)
+        return False
+
+    def handover():
+        global PLAYBACK_START_TIME, PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+        global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA, _RADIO_SCROBBLE_CURRENT_KEY
+        player = APP_INSTANCE.player
+        try:
+            _invalidate_tidal_stream_resolution("time-machine-tidal")
+            _invalidate_qobuz_playback("time-machine-tidal")
+            _clear_local_playback_context()
+            cancel_scrobble()
+            if RADIO_MODE:
+                _cancel_pending_radio_start()
+                _METADATA_REGISTRY.detach()
+                _set_radio_switching_guard()
+                CURRENT_RADIO_METADATA = {}
+                _RADIO_SCROBBLE_CURRENT_KEY = None
+                _set_current_radio_artwork({})
+                RADIO_MODE = False
+                CURRENT_RADIO = None
+            _set_player_live_radio_mode(player, False)
+            _disarm_queue_auto_advance("time-machine-tidal")
+            _cancel_idle_release()
+
+            bit_depth, sample_rate = (quality or (None, None))
+            try:
+                bit_depth = int(bit_depth or 0) or None
+            except (ValueError, TypeError):
+                bit_depth = None
+            try:
+                sample_rate = int(sample_rate or 0) or None
+            except (ValueError, TypeError):
+                sample_rate = None
+            if not bit_depth and not sample_rate:
+                try:
+                    bit_depth, sample_rate = parse_quality_from_log(
+                        str(getattr(track, "audio_quality", "") or "")
+                    )
+                except Exception:
+                    pass
+            CURRENT_STREAM_INFO.update({"bit_depth": bit_depth,
+                                        "sample_rate": sample_rate,
+                                        "codec": "FLAC", "channels": None})
+            for field in ("observed_sample_rate", "observed_bit_depth",
+                          "output_sample_rate", "output_bit_depth", "output_channels"):
+                CURRENT_STREAM_INFO.pop(field, None)
+            artist = getattr(track, "artist", None)
+            album = getattr(track, "album", None)
+            cover_url = ""
+            for attr in ("cover", "image", "squareImage", "imageId"):
+                cid = getattr(album, attr, None) if album else None
+                if cid and str(cid).strip():
+                    cover_url = ("https://resources.tidal.com/images/"
+                                 + str(cid).replace("-", "/") + "/320x320.jpg")
+                    break
+            CURRENT_CONTEXT.update({
+                "track_id": request.recording_id,
+                "title": str(getattr(track, "name", "") or ""),
+                "duration": int(getattr(track, "duration", 0) or 0),
+                "artist": str(getattr(artist, "name", "") or "") if artist else "",
+                "artist_id": str(getattr(artist, "id", "") or "") if artist else "",
+                "album": str(getattr(album, "name", "") or "") if album else "",
+                "album_id": str(getattr(album, "id", "") or "") if album else "",
+                "cover": cover_url,
+                "context_title": "The Listening Room",
+                "context_type": "time_machine",
+                "context_id": request.entry_id,
+            })
+            PAUSED_PLAYBACK_POSITION = 0.0
+            PAUSED_PLAYBACK_TRACK_ID = None
+            PLAYBACK_START_TIME = time.time()
+            if player.load(uri) is False:
+                return False
+            if player.play() is False:
+                return False
+            _TM_EOS_GATE.bind(player, ticket)
+            try:
+                start_current_scrobble(build_current_scrobble_track("tidal"),
+                                       PLAYBACK_START_TIME)
+            except Exception as exc:
+                logger.debug("TM TIDAL scrobble scheduling failed: %s", exc)
+            return True
+        except Exception as exc:
+            logger.warning("TM TIDAL player handover failed: %s", type(exc).__name__)
+            return False
+
+    if _time_machine_transport_planner().commit_if_current(ticket, handover):
+        _remember_infinite_play_streaming_start("tidal", ticket)
+    else:
+        _time_machine_transport_planner().complete_unavailable(ticket)
+    return False
+
+
+def _tm_resolve_original_local(request):
+    """Resolve the exact original Local/CUE ID on the existing GLib thread."""
+    ticket = request.ticket
+    if not _TM_COORDINATOR.is_current(ticket):
+        return False
+    try:
+        result = _local_library_play_payload(
+            {"id": request.recording_id, "context_type": "time_machine",
+             "context_id": request.entry_id, "context_title": "The Listening Room"},
+            _tm_ticket=ticket,
+        )
+    except Exception as exc:
+        logger.warning("TM original Local resolution failed: %s", type(exc).__name__)
+        result = {"ok": False}
+    if not isinstance(result, dict) or not result.get("ok"):
+        _time_machine_transport_planner().complete_unavailable(ticket)
+    return False
+
+
+def _tm_report_local_handover_failure(ticket):
+    """Settle a genuine Local resolution failure, never a superseded ticket."""
+    if (isinstance(ticket, PlaybackTicket)
+            and ticket.origin == Origin.TIME_MACHINE
+            and _TM_COORDINATOR.is_current(ticket)):
+        _time_machine_transport_planner().complete_unavailable(ticket)
+    return False
+
 
 # TIDAL track and stream URL resolution performs network I/O. Keep that work
 # away from the GLib main loop and use a generation token so a late result
@@ -323,6 +1486,7 @@ def _tidal_stream_resolution_matches(
     expected_index,
     expected_track_id,
     consume=False,
+    committed=False,
 ):
     global _TIDAL_STREAM_RESOLUTION_PENDING
 
@@ -338,9 +1502,9 @@ def _tidal_stream_resolution_matches(
 
         with _QUEUE_LOCK:
             queue_matches = (
-                0 <= expected[1] < len(PLAY_QUEUE)
-                and QUEUE_INDEX == expected[1]
-                and str(PLAY_QUEUE[expected[1]]) == expected[2]
+                (committed or QUEUE_INDEX == expected[1])
+                and 0 <= QUEUE_INDEX < len(PLAY_QUEUE)
+                and str(PLAY_QUEUE[QUEUE_INDEX]) == expected[2]
             )
 
         if not queue_matches or consume:
@@ -429,6 +1593,7 @@ def _arm_qobuz_hardware_clock_commit(
     target_queue_id,
     *,
     scrobble=False,
+    playback_ticket=None,
 ):
     global _QOBUZ_HARDWARE_CLOCK_PENDING
     global PLAYBACK_START_TIME
@@ -441,6 +1606,7 @@ def _arm_qobuz_hardware_clock_commit(
         "generation": int(generation),
         "target_queue_id": target,
         "scrobble": bool(scrobble),
+        "playback_ticket": playback_ticket,
     }
 
     with _QOBUZ_HARDWARE_CLOCK_LOCK:
@@ -502,6 +1668,7 @@ def _maybe_commit_qobuz_hardware_clock_ready():
             return False
 
         scrobble = bool(current.get("scrobble"))
+        playback_ticket = current.get("playback_ticket")
         _QOBUZ_HARDWARE_CLOCK_PENDING = None
         PLAYBACK_START_TIME = committed_at
 
@@ -509,6 +1676,10 @@ def _maybe_commit_qobuz_hardware_clock_ready():
         "Qobuz hardware clock committed: generation=%s target=%s",
         expected_generation,
         expected_target,
+    )
+
+    _remember_infinite_play_streaming_start(
+        "qobuz", playback_ticket
     )
 
     if scrobble:
@@ -626,13 +1797,15 @@ def _maybe_commit_qobuz_replacement_hardware_ready():
     if not _qobuz_hardware_playback_committed():
         return False
 
+    request = state.get("request_id")
     generation = state.get("generation")
     target_queue_id = state.get("target_queue_id")
-    if generation is None or not target_queue_id:
+    if request is None or generation is None or not target_queue_id:
         return False
 
     return _clear_qobuz_replacement_pending(
         "qobuz-replacement-hardware-running",
+        request_id=request,
         generation=generation,
         target_queue_id=target_queue_id,
     )
@@ -647,14 +1820,14 @@ def _qobuz_replacement_is_pending():
         return isinstance(_QOBUZ_REPLACEMENT_PENDING, dict)
 
 
-def _prepare_qobuz_replacement_pending(target_queue_id, reason):
+def _prepare_qobuz_replacement_pending(target_queue_id, reason, *, admit=None):
     """Mark presentation continuity before tearing down an active Qobuz track."""
     global _QOBUZ_REPLACEMENT_SERIAL
     global _QOBUZ_REPLACEMENT_PENDING
 
     target_queue_id = str(target_queue_id or "").strip()
     if not target_queue_id.startswith("qobuz:"):
-        return None
+        return None if admit is None else (admit() is True, None)
 
     active = _qobuz_playback_is_active()
     with _QOBUZ_REPLACEMENT_LOCK:
@@ -666,21 +1839,32 @@ def _prepare_qobuz_replacement_pending(target_queue_id, reason):
             isinstance(current, dict)
             and current.get("target_queue_id") == target_queue_id
             and current.get("generation") is None
+            and not current.get("eos_handoff")
+            and current.get("eos_successor") is None
         ):
+            if admit is not None:
+                return False, None
             return int(current["request_id"])
 
         if not active and not isinstance(current, dict):
-            return None
+            return None if admit is None else (False, None)
 
-        _QOBUZ_REPLACEMENT_SERIAL += 1
-        request_id = int(_QOBUZ_REPLACEMENT_SERIAL)
-        _QOBUZ_REPLACEMENT_PENDING = {
+        request_id = _QOBUZ_REPLACEMENT_SERIAL + 1
+        pending = {
             "request_id": request_id,
             "target_queue_id": target_queue_id,
             "generation": None,
             "armed": False,
         }
+        if admit is not None and admit() is not True:
+            return False, None
+        if admit is not None:
+            pending["eos_handoff"] = True
+        _QOBUZ_REPLACEMENT_SERIAL = request_id
+        _QOBUZ_REPLACEMENT_PENDING = pending
 
+    if admit is not None:
+        return True, request_id
     logger.info(
         "Qobuz replacement presentation pending: request=%s target=%s reason=%s",
         request_id,
@@ -739,6 +1923,7 @@ def _clear_qobuz_replacement_pending(
     generation=None,
     target_queue_id=None,
     require_unbound=False,
+    request_id=None,
 ):
     """Clear only the matching replacement, unless called for genuine idle."""
     global _QOBUZ_REPLACEMENT_PENDING
@@ -758,6 +1943,8 @@ def _clear_qobuz_replacement_pending(
         if target_queue_id is not None and state.get("target_queue_id") != target_queue_id:
             return False
         if require_unbound and state.get("generation") is not None:
+            return False
+        if request_id is not None and state.get("request_id") != request_id:
             return False
         cleared = dict(state)
         _QOBUZ_REPLACEMENT_PENDING = None
@@ -809,6 +1996,9 @@ def _defer_qobuz_resolution(
         replaced = dict(current) if isinstance(current, dict) else None
         _QOBUZ_DEFERRED_RESOLUTION = deferred
 
+    replaced_request = ((replaced or {}).get("queue_context") or {}).get("_qobuz_eos_request")
+    if replaced_request is not None and replaced_request != (queue_context or {}).get("_qobuz_eos_request"):
+        _finish_qobuz_eos_dispatch(replaced_request)
     logger.info(
         "Qobuz resolver deferred latest-wins: "
         "serial=%s target=%s replaced_serial=%s",
@@ -838,6 +2028,9 @@ def _clear_qobuz_deferred_resolution(reason, max_serial=None):
         cleared = dict(current)
         _QOBUZ_DEFERRED_RESOLUTION = None
 
+    request = (cleared.get("queue_context") or {}).get("_qobuz_eos_request")
+    if request is not None:
+        _finish_qobuz_eos_dispatch(request)
     logger.info(
         "Qobuz deferred resolver cleared: serial=%s target=%s reason=%s",
         cleared.get("request_serial"),
@@ -857,6 +2050,19 @@ def _take_qobuz_deferred_resolution():
         return dict(current)
 
 
+def _finish_qobuz_eos_dispatch(request):
+    # Bound work belongs to its resolver. Keep unbound work only for the
+    # exact request retained by the existing busy retry.
+    with _QOBUZ_DEFERRED_RESOLUTION_LOCK:
+        deferred = _QOBUZ_DEFERRED_RESOLUTION or {}
+        context = deferred.get("queue_context") or {}
+        if context.get("_qobuz_eos_request") == request:
+            return
+    _clear_qobuz_replacement_pending(
+        "qobuz-eos-dispatch-ended", request_id=request, require_unbound=True,
+    )
+
+
 def _drain_qobuz_deferred_resolution():
     """Attempt the single newest deferred request after resolver capacity frees."""
     deferred = _take_qobuz_deferred_resolution()
@@ -865,7 +2071,14 @@ def _drain_qobuz_deferred_resolution():
 
     payload = dict(deferred.get("payload") or {})
     queue_context = deferred.get("queue_context")
+    request = (queue_context or {}).get("_qobuz_eos_request")
     target_queue_id = str(deferred.get("target_queue_id") or "").strip()
+
+    if not _tm_qobuz_queue_ticket_current(queue_context):
+        logger.info("Discarding stale generation before deferred Qobuz dispatch")
+        if request is not None:
+            _finish_qobuz_eos_dispatch(request)
+        return False
 
     if (
         isinstance(queue_context, dict)
@@ -877,11 +2090,14 @@ def _drain_qobuz_deferred_resolution():
             deferred.get("request_serial"),
             target_queue_id,
         )
-        _clear_qobuz_replacement_pending(
-            "qobuz-deferred-queue-context-superseded",
-            target_queue_id=target_queue_id,
-            require_unbound=True,
-        )
+        if request is not None:
+            _finish_qobuz_eos_dispatch(request)
+        else:
+            _clear_qobuz_replacement_pending(
+                "qobuz-deferred-queue-context-superseded",
+                target_queue_id=target_queue_id,
+                require_unbound=True,
+            )
         return False
 
     normalized_queue_context = (
@@ -890,16 +2106,20 @@ def _drain_qobuz_deferred_resolution():
         else None
     )
 
-    result = _qobuz_test_play_payload(
-        payload,
-        _queue_context=normalized_queue_context,
-    )
-    result = _apply_qobuz_queue_resolution_policy(
-        result,
-        payload,
-        normalized_queue_context,
-        int(deferred.get("request_serial") or 0),
-    )
+    try:
+        result = _qobuz_test_play_payload(
+            payload,
+            _queue_context=normalized_queue_context,
+        )
+        result = _apply_qobuz_queue_resolution_policy(
+            result,
+            payload,
+            normalized_queue_context,
+            int(deferred.get("request_serial") or 0),
+        )
+    finally:
+        if request is not None:
+            _finish_qobuz_eos_dispatch(request)
 
     if not result.get("ok"):
         logger.warning(
@@ -907,11 +2127,12 @@ def _drain_qobuz_deferred_resolution():
             target_queue_id,
             result.get("error"),
         )
-        _clear_qobuz_replacement_pending(
-            "qobuz-deferred-resolution-failed",
-            target_queue_id=target_queue_id,
-            require_unbound=True,
-        )
+        if request is None:
+            _clear_qobuz_replacement_pending(
+                "qobuz-deferred-resolution-failed",
+                target_queue_id=target_queue_id,
+                require_unbound=True,
+            )
 
     return False
 
@@ -944,16 +2165,35 @@ def _apply_qobuz_queue_resolution_policy(
             )
         return result
 
-    _prepare_qobuz_replacement_pending(
-        target_queue_id,
-        "qobuz-resolution-busy-deferred",
-    )
-    _defer_qobuz_resolution(
-        request_serial,
-        payload,
-        queue_context,
-        target_queue_id,
-    )
+    request = (queue_context or {}).get("_qobuz_eos_request")
+    owner = (queue_context or {}).get("_tm_ticket")
+    deferred = False
+
+    def publish_retry():
+        nonlocal deferred
+        if request is None:
+            _prepare_qobuz_replacement_pending(
+                target_queue_id,
+                "qobuz-resolution-busy-deferred",
+            )
+        else:
+            with _QOBUZ_REPLACEMENT_LOCK:
+                pending = _QOBUZ_REPLACEMENT_PENDING
+                if (not isinstance(pending, dict) or pending["request_id"] != request
+                        or pending.get("eos_successor") is not owner
+                        or pending["target_queue_id"] != target_queue_id
+                        or pending["generation"] is not None):
+                    return
+        deferred = _defer_qobuz_resolution(
+            request_serial, payload, queue_context, target_queue_id,
+        )
+
+    if owner is None:
+        publish_retry()
+    elif not _TM_COORDINATOR.run_if_current(owner, publish_retry):
+        return {"ok": False, "source": "qobuz", "error": "superseded_generation"}
+    if request is not None and not deferred:
+        return {"ok": False, "source": "qobuz", "error": "superseded_generation"}
 
     return {
         "ok": True,
@@ -1151,10 +2391,67 @@ def _qobuz_queue_native_track_id(track_id, meta=None):
     return native_id
 
 
+def _tm_qobuz_queue_ticket_current(queue_context):
+    """Reject a superseded NORMAL or DIRECT Qobuz resolution/commit.
+
+    The Q4 HTTP ingress creates a DIRECT ticket after all provider validation
+    and resolver-capacity checks, before shared-player side effects. Queued
+    Qobuz retains its NORMAL ticket and exact queue identity. The legacy
+    no-context path is kept only for isolated provider compatibility tests.
+    Caller must not hold normal queue, TIDAL or Qobuz provider locks.
+    """
+    if not isinstance(queue_context, dict):
+        return True
+    ticket = queue_context.get("_tm_ticket")
+    if ticket is None:
+        return not bool(queue_context.get("_tm_generation_required"))
+    if not isinstance(ticket, PlaybackTicket):
+        return False
+    if queue_context.get("_tm_original_request") is not None:
+        request = queue_context.get("_tm_original_request")
+        rid = getattr(request, "recording_id", None)
+        return bool(
+            ticket.origin == Origin.TIME_MACHINE
+            and ticket is getattr(request, "ticket", None)
+            and ticket.entry_id == getattr(request, "entry_id", None)
+            and ticket.recording_id == rid
+            and getattr(request, "source", None) == "qobuz"
+            and isinstance(rid, str) and rid.startswith("qobuz:")
+            and rid[6:].isascii() and rid[6:].isdigit()
+            and int(rid[6:]) > 0
+            and "queue_id" not in queue_context
+            and "queue_index" not in queue_context
+            and queue_context.get("_tm_direct_proof") is not True
+            and _TM_COORDINATOR.is_current(ticket)
+        )
+    if queue_context.get("_tm_direct_proof") is True:
+        direct_id = str(queue_context.get("_tm_direct_recording_id") or "")
+        return bool(
+            ticket.origin == Origin.DIRECT
+            and ticket.recording_id == direct_id
+            and direct_id.startswith("qobuz:")
+            and direct_id[6:].isascii() and direct_id[6:].isdigit()
+            and int(direct_id[6:]) > 0
+            and not queue_context.get("queue_id")
+            and not queue_context.get("queue_index")
+            and _TM_COORDINATOR.is_current(ticket)
+        )
+    expected_id = str(queue_context.get("queue_id") or "")
+    return bool(
+        ticket.origin == Origin.NORMAL
+        and ticket.recording_id == expected_id
+        and _TM_COORDINATOR.is_current(ticket)
+    )
+
+
 def _qobuz_queue_context_matches(queue_context):
-    """Reject a queued Qobuz completion after queue selection changes."""
+    """Validate NORMAL selection or the independent DIRECT Q4 context."""
     if not queue_context:
         return True
+    if (queue_context.get("_tm_direct_proof") is True
+            or queue_context.get("_tm_original_request") is not None):
+        # Neither direct proof nor Time Machine can consult normal queue.
+        return _tm_qobuz_queue_ticket_current(queue_context)
 
     try:
         expected_index = int(queue_context.get("queue_index"))
@@ -1167,9 +2464,9 @@ def _qobuz_queue_context_matches(queue_context):
 
     with _QUEUE_LOCK:
         return bool(
-            0 <= expected_index < len(PLAY_QUEUE)
-            and QUEUE_INDEX == expected_index
-            and str(PLAY_QUEUE[expected_index]) == expected_id
+            (queue_context.get("_queue_committed") or QUEUE_INDEX == expected_index)
+            and 0 <= QUEUE_INDEX < len(PLAY_QUEUE)
+            and str(PLAY_QUEUE[QUEUE_INDEX]) == expected_id
         )
 
 
@@ -1352,10 +2649,11 @@ _APP_SETTINGS_FILE = os.path.join(
     os.path.expanduser("~"), ".config", "hiresti", "srova_settings.json"
 )
 _APP_SETTINGS_LOCK = threading.Lock()
+_INFINITE_PLAY_REMEMBER_LOCK = threading.Lock()
 _APP_SETTINGS = {
     "tidal_infinite_play": False,
     "tidal_infinite_play_mode": "similar_artist",
-    "infinite_play_provider": "tidal",
+    "infinite_play_last_streaming_provider": None,
     "automix_provider": "tidal",
     "playlist_maintenance_provider": "tidal",
     "recommended_audio_outputs_only": True,
@@ -1679,20 +2977,218 @@ def _validate_web_port(port):
     return value
 
 
+_K3_STARTUP_SILENCE_ENV = "SROVA_REM2N10_STARTUP_SILENCE_MS"
+_SROVA_ENV_WRITE_LOCK = threading.Lock()
+
+
+def _k3_env_records(path):
+    """Locate only raw K3 records; never interpret other environment values."""
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return ()
+
+    if "\ufeff" in text or any(
+        ord(char) < 32 and char not in "\t\r\n" for char in text
+    ):
+        raise ValueError("Cannot safely preserve K3 environment records")
+
+    records = []
+    newline = re.compile(r"[\r\n]")
+    pos = 0
+    while pos < len(text):
+        start = pos
+        match = newline.search(text, pos)
+        end = match.start() if match else len(text)
+        first = text[pos:end].lstrip(" \t")
+        name, sep, _ = first.partition("=")
+        if first.startswith(("#", ";")):
+            # Older systemd parsers can continue an escaped comment
+            # onto the next physical line. Do not reinterpret it.
+            if first.endswith("\\"):
+                raise ValueError(
+                    "Cannot safely preserve K3: ambiguous comment continuation"
+                )
+            pos = end + 1 if match else end
+            continue
+
+        if not sep:
+            pos = end + 1 if match else end
+            continue
+
+        name = name.rstrip(" \t")
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+            raise ValueError(
+                "Cannot safely preserve K3: malformed environment assignment"
+            )
+        pos = text.index("=", start, end) + 1
+        mode = "start"
+        escaped = False
+        terminated = False
+
+        # Recognize record boundaries only. Do not decode values.
+        while pos < len(text):
+            char = text[pos]
+            pos += 1
+            if escaped:
+                escaped = False
+                continue
+            if mode in ("single", "double"):
+                if char == ("'" if mode == "single" else '"'):
+                    mode = "start"
+                elif mode == "double" and char == "\\":
+                    escaped = True
+                continue
+            if char in "\r\n":
+                if char == "\r" and text[pos:pos + 1] == "\n":
+                    pos += 1
+                terminated = True
+                break
+            if mode == "start":
+                if char in " \t":
+                    continue
+                if char in "'\"":
+                    mode = "single" if char == "'" else "double"
+                    continue
+                mode = "plain"
+            if char == "\\":
+                escaped = True
+
+        if escaped or mode in ("single", "double") or (
+            not terminated and text[start:pos].endswith(("\n", "\r"))
+        ):
+            raise ValueError(
+                "Cannot safely preserve K3: incomplete environment record"
+            )
+
+        record = text[start:pos]
+        continuation = re.split(r"\r\n|\r|\n", record)[1:]
+
+        if name == _K3_STARTUP_SILENCE_ENV:
+            # The existing physical-line parser must not emit fake
+            # assignments from the body of a multiline K3 record.
+            if any("=" in line and not line.lstrip().startswith("#")
+                   for line in continuation):
+                raise ValueError(
+                    "Cannot safely preserve K3: ambiguous continuation"
+                )
+            records.append(record)
+        elif any(line.partition("=")[1] and
+                 line.partition("=")[0].strip() == _K3_STARTUP_SILENCE_ENV
+                 for line in continuation):
+            raise ValueError(
+                "Cannot safely preserve K3: embedded assignment-like text"
+            )
+
+    return tuple(records)
+
+
+def _replace_srova_env_preserving_k3(
+    env, ordered_keys, records, edited_by, original_stat
+):
+    """Publish only validated bytes owned by this write transaction."""
+    import stat
+    import tempfile
+
+    destination = _SROVA_ENV_FILE
+    directory = os.path.dirname(os.path.abspath(destination))
+    os.makedirs(directory, exist_ok=True)
+    tmp = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=directory,
+            prefix="." + os.path.basename(destination) + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp = f.name
+            f.write("# SROVA runtime environment\n")
+            f.write("# Edited by the SROVA Settings %s section.\n" % edited_by)
+            for key in ordered_keys:
+                f.write(f"{key}={str(env.get(key, ''))}\n")
+            f.writelines(records)
+            f.flush()
+
+            if _k3_env_records(tmp) != records:
+                raise ValueError(
+                    "Cannot safely preserve K3 during Settings save"
+                )
+
+            if original_stat is not None:
+                current = os.fstat(f.fileno())
+                if (
+                    current.st_uid != original_stat.st_uid
+                    or current.st_gid != original_stat.st_gid
+                ):
+                    os.fchown(
+                        f.fileno(),
+                        original_stat.st_uid,
+                        original_stat.st_gid,
+                    )
+                os.fchmod(f.fileno(), stat.S_IMODE(original_stat.st_mode))
+
+        os.replace(tmp, destination)
+        tmp = None
+
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+
+
+def _write_srova_env_transaction(values, edited_by, preferred):
+    """Serialize the complete read, merge, validate and replace operation."""
+    import stat
+
+    with _SROVA_ENV_WRITE_LOCK:
+        try:
+            original_stat = os.lstat(_SROVA_ENV_FILE)
+        except FileNotFoundError:
+            original_stat = None
+
+        if (
+            original_stat is not None
+            and not stat.S_ISREG(original_stat.st_mode)
+        ):
+            raise ValueError(
+                "Cannot safely preserve K3: environment file is not a regular file"
+            )
+
+        records = _k3_env_records(_SROVA_ENV_FILE)
+        env = _load_srova_env_values()
+        env.pop(_K3_STARTUP_SILENCE_ENV, None)
+
+        for key, value in values.items():
+            if str(key) == _K3_STARTUP_SILENCE_ENV:
+                raise ValueError(
+                    "K3 startup silence is an operator environment setting"
+                )
+            env[str(key)] = str(value)
+
+        ordered_keys = [key for key in preferred if key in env]
+        ordered_keys.extend(
+            sorted(key for key in env if key not in ordered_keys)
+        )
+
+        _replace_srova_env_preserving_k3(
+            env, ordered_keys, records, edited_by, original_stat
+        )
+
+
 def _write_srova_env_port(port):
     port = _validate_web_port(port)
-    env = _load_srova_env_values()
-    env["SROVA_PORT"] = str(port)
-    tmp = _SROVA_ENV_FILE + ".tmp"
-    os.makedirs(os.path.dirname(_SROVA_ENV_FILE), exist_ok=True)
-    ordered_keys = ["SROVA_PORT"] + sorted(k for k in env if k != "SROVA_PORT")
-    with open(tmp, "w") as f:
-        f.write("# SROVA runtime environment\n")
-        f.write("# Edited by the SROVA Settings Remote Access section.\n")
-        for key in ordered_keys:
-            value = str(env.get(key, ""))
-            f.write(f"{key}={value}\n")
-    os.replace(tmp, _SROVA_ENV_FILE)
+    _write_srova_env_transaction(
+        {"SROVA_PORT": str(port)},
+        "Remote Access",
+        ["SROVA_PORT"],
+    )
     return port
 
 
@@ -1776,11 +3272,6 @@ def _local_library_path_diagnostics(path):
 
 
 def _write_srova_env_values(values, edited_by):
-    env = _load_srova_env_values()
-    for key, value in values.items():
-        env[str(key)] = str(value)
-    tmp = _SROVA_ENV_FILE + ".tmp"
-    os.makedirs(os.path.dirname(_SROVA_ENV_FILE), exist_ok=True)
     preferred = [
         _SROVA_LAN_ADDRESS_ENV,
         "SROVA_PORT",
@@ -1788,15 +3279,7 @@ def _write_srova_env_values(values, edited_by):
         _NETWORK_MUSIC_ROOTS_ENV,
         _NETWORK_ROOT_MIGRATION_ENV,
     ]
-    ordered_keys = [k for k in preferred if k in env]
-    ordered_keys.extend(sorted(k for k in env if k not in ordered_keys))
-    with open(tmp, "w") as f:
-        f.write("# SROVA runtime environment\n")
-        f.write("# Edited by the SROVA Settings %s section.\n" % edited_by)
-        for key in ordered_keys:
-            value = str(env.get(key, ""))
-            f.write(f"{key}={value}\n")
-    os.replace(tmp, _SROVA_ENV_FILE)
+    _write_srova_env_transaction(values, edited_by, preferred)
 
 
 def _validate_local_library_root(raw_path):
@@ -3939,6 +5422,10 @@ def _status_playback_context(player):
     points at a Local item.  Treat that mismatch as idle unless an active local,
     radio, or matching Tidal context proves the current item is resumable.
     """
+    tm_context = _tm_authoritative_status_context(player)
+    if tm_context is not None:
+        return tm_context
+
     try:
         is_playing = bool(player.is_playing()) if player is not None else False
     except Exception:
@@ -4240,15 +5727,15 @@ def _reset_idle_playback_context():
     PLAYBACK_START_TIME = None
 
 
-def _finalize_end_of_queue_playback(reason):
-    """Stop final queue playback while preserving queue/repeat/shuffle state."""
+def _finalize_end_of_queue_playback(reason, _tm_idle_generation=None, *, _stop_issued=False):
+    """Stop final playback; optionally fence TM retired-owner DAC release."""
     _invalidate_tidal_stream_resolution(reason)
     _invalidate_qobuz_playback(reason)
     global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
     logger.info("%s", reason)
     try:
         player = APP_INSTANCE.player if APP_INSTANCE is not None else None
-        if player is not None and hasattr(player, "stop"):
+        if not _stop_issued and player is not None and hasattr(player, "stop"):
             player.stop()
     except Exception as e:
         logger.debug("End-of-queue player.stop() failed: %s", e)
@@ -4256,26 +5743,34 @@ def _finalize_end_of_queue_playback(reason):
     PAUSED_PLAYBACK_TRACK_ID = None
     _disarm_queue_auto_advance(reason)
     _reset_idle_playback_context()
-    _schedule_idle_release(5)
+    _schedule_idle_release(5, _tm_idle_generation=_tm_idle_generation)
     return False
+
+
+def _local_playback_queue_position():
+    if not _is_local_playback_context() or not PLAY_QUEUE:
+        return None
+    if _active_local_cue_album_context() and not PLAY_QUEUE_PENDING_AFTER_CONTEXT:
+        return None
+    current_id = str(LOCAL_PLAYBACK_CONTEXT.get("track_id") or CURRENT_CONTEXT.get("track_id") or "")
+    if not current_id:
+        return None
+    if 0 <= QUEUE_INDEX < len(PLAY_QUEUE) and str(PLAY_QUEUE[QUEUE_INDEX]) == current_id:
+        return QUEUE_INDEX
+    try:
+        return PLAY_QUEUE.index(current_id)
+    except ValueError:
+        return None
 
 
 def _local_playback_has_queue_position():
     global QUEUE_INDEX
-    if not _is_local_playback_context() or not PLAY_QUEUE:
-        return False
-    if _active_local_cue_album_context() and not PLAY_QUEUE_PENDING_AFTER_CONTEXT:
-        return False
-    current_id = str(LOCAL_PLAYBACK_CONTEXT.get("track_id") or CURRENT_CONTEXT.get("track_id") or "")
-    if not current_id:
-        return False
-    if 0 <= QUEUE_INDEX < len(PLAY_QUEUE) and str(PLAY_QUEUE[QUEUE_INDEX]) == current_id:
+    with _QUEUE_LOCK:
+        position = _local_playback_queue_position()
+        if position is None:
+            return False
+        QUEUE_INDEX = position
         return True
-    try:
-        QUEUE_INDEX = PLAY_QUEUE.index(current_id)
-        return True
-    except ValueError:
-        return False
 
 
 
@@ -4589,6 +6084,8 @@ def _load_app_settings():
                 with open(_APP_SETTINGS_FILE, "r") as f:
                     data = json.load(f) or {}
                 if isinstance(data, dict):
+                    # A legacy manual preference is not playback history.
+                    data.pop("infinite_play_provider", None)
                     _APP_SETTINGS.update(data)
         except Exception as e:
             logger.warning("load_app_settings failed: %s", e)
@@ -4702,10 +6199,42 @@ def _normalise_infinite_play_provider(provider):
 
 
 def _infinite_play_saved_provider():
+    """Return verified playback memory, never a manual preference."""
     with _APP_SETTINGS_LOCK:
-        return _normalise_infinite_play_provider(
-            _APP_SETTINGS.get("infinite_play_provider")
+        provider = _APP_SETTINGS.get(
+            "infinite_play_last_streaming_provider"
         )
+    return provider if provider in ("tidal", "qobuz") else None
+
+
+def _remember_infinite_play_streaming_start(provider, ticket):
+    """Persist only a still-current, accepted streaming start.
+
+    The caller invokes this after the playback coordinator has
+    accepted a real TIDAL start, or after Qobuz hardware proof.
+    Currentness is checked again under the coordinator lock so
+    superseded completions cannot overwrite newer playback.
+    """
+    if provider not in ("tidal", "qobuz") or ticket is None:
+        return False
+
+    with _INFINITE_PLAY_REMEMBER_LOCK:
+        changed = [False]
+
+        def remember():
+            with _APP_SETTINGS_LOCK:
+                key = "infinite_play_last_streaming_provider"
+                if _APP_SETTINGS.get(key) != provider:
+                    _APP_SETTINGS[key] = provider
+                    changed[0] = True
+
+        if not _TM_COORDINATOR.run_if_current(ticket, remember):
+            return False
+
+        if changed[0]:
+            return bool(_save_app_settings())
+
+        return True
 
 
 def _qobuz_infinite_play_available():
@@ -4731,22 +6260,20 @@ def _qobuz_infinite_play_available():
 
 
 def _effective_infinite_play_provider():
-    """Resolve runtime provider without destroying the saved preference."""
+    """Use the verified last-started provider when authenticated."""
     saved = _infinite_play_saved_provider()
+    if saved is None:
+        return None
 
-    try:
-        tidal_available = bool(_tidal_login_snapshot())
-    except Exception:
-        tidal_available = False
+    if saved == "tidal":
+        try:
+            return "tidal" if _tidal_login_snapshot() else None
+        except Exception:
+            return None
 
-    qobuz_available = _qobuz_infinite_play_available()
+    if saved == "qobuz":
+        return "qobuz" if _qobuz_infinite_play_available() else None
 
-    if tidal_available and qobuz_available:
-        return saved
-    if tidal_available:
-        return "tidal"
-    if qobuz_available:
-        return "qobuz"
     return None
 
 
@@ -4764,14 +6291,11 @@ def _set_tidal_infinite_play_settings(
     mode=None,
     provider=None,
 ):
-    normalized_provider = None
-
     if provider is not None:
-        normalized_provider = str(provider or "").strip().lower()
-        if normalized_provider not in ("tidal", "qobuz"):
-            raise ValueError(
-                "Infinite Play provider must be tidal or qobuz."
-            )
+        raise ValueError(
+            "Infinite Play provider is selected automatically "
+            "from verified streaming playback."
+        )
 
     with _APP_SETTINGS_LOCK:
         if enabled is not None:
@@ -4780,11 +6304,6 @@ def _set_tidal_infinite_play_settings(
         if mode is not None:
             _APP_SETTINGS["tidal_infinite_play_mode"] = (
                 _normalise_tidal_infinite_play_mode(mode)
-            )
-
-        if normalized_provider is not None:
-            _APP_SETTINGS["infinite_play_provider"] = (
-                normalized_provider
             )
 
     _save_app_settings()
@@ -5245,25 +6764,43 @@ def _set_provider_radio_visibility_settings(
 # =========================================================================
 
 def save_queue():
-    """Persist queue state to disk asynchronously (daemon thread)."""
+    """Persist a coherent, versioned queue snapshot asynchronously.
+
+    Queue snapshots are ordered while holding _QUEUE_LOCK. The save
+    worker lock prevents writers from sharing the temporary filename,
+    and obsolete generations cannot overwrite later queue states.
+    """
+    global _QUEUE_SAVE_GENERATION
+    try:
+        with _QUEUE_LOCK:
+            data = {
+                "queue": list(PLAY_QUEUE),
+                "queue_index": QUEUE_INDEX,
+                "repeat_mode": REPEAT_MODE,
+                "shuffle_on": SHUFFLE_ON,
+                "original_queue": list(ORIGINAL_QUEUE),
+                "meta_cache": dict(PLAY_QUEUE_META_CACHE),
+                "infinite_play_history": list(INFINITE_PLAY_HISTORY),
+            }
+            _QUEUE_SAVE_GENERATION += 1
+            generation = _QUEUE_SAVE_GENERATION
+    except Exception as e:
+        logger.warning("save_queue snapshot failed: %s", e)
+        return None
+
     def _save():
         try:
-            os.makedirs(os.path.dirname(_QUEUE_FILE), exist_ok=True)
-            data = {
-                "queue":          list(PLAY_QUEUE),
-                "queue_index":    QUEUE_INDEX,
-                "repeat_mode":    REPEAT_MODE,
-                "shuffle_on":     SHUFFLE_ON,
-                "original_queue": list(ORIGINAL_QUEUE),
-                "meta_cache":     dict(PLAY_QUEUE_META_CACHE),
-                "infinite_play_history": list(INFINITE_PLAY_HISTORY)
-            }
-            tmp = _QUEUE_FILE + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(data, f)
-            os.replace(tmp, _QUEUE_FILE)
+            with _QUEUE_SAVE_LOCK:
+                if generation != _QUEUE_SAVE_GENERATION:
+                    return
+                os.makedirs(os.path.dirname(_QUEUE_FILE), exist_ok=True)
+                tmp = _QUEUE_FILE + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(data, f)
+                os.replace(tmp, _QUEUE_FILE)
         except Exception as e:
             logger.warning("save_queue failed: %s", e)
+
     t = threading.Thread(target=_save, daemon=True)
     t.start()
     return t
@@ -8178,7 +9715,8 @@ def _playback_audio_output_ready():
     if player is None:
         return False
     try:
-        return bool(getattr(player, "exclusive_lock_mode", False))
+        return (bool(getattr(player, "exclusive_lock_mode", False))
+                and not getattr(getattr(player, "_rust", None), "_output_route_uncertain", False))
     except Exception:
         return False
 
@@ -9147,7 +10685,7 @@ def _local_library_artist_payload(artist="", limit=1000):
         return {"ok": False, "error": "local_library_artist_failed"}
 
 
-def _local_library_play_payload(payload):
+def _local_library_play_payload(payload, _tm_ticket=None):
     global PLAY_QUEUE, QUEUE_INDEX, ORIGINAL_QUEUE, PLAY_QUEUE_META_CACHE, PLAY_QUEUE_PENDING_AFTER_CONTEXT
     if local_library_rebuild_running():
         return _local_library_maintenance_busy_payload({
@@ -9183,6 +10721,9 @@ def _local_library_play_payload(payload):
     if not (0 <= start_index < len(track_ids)) or track_ids[start_index] != track_id:
         start_index = track_ids.index(track_id) if track_id in track_ids else 0
     context_type = str((payload or {}).get("context_type") or "").strip()
+    if _tm_ticket is not None and _tm_ticket.origin == Origin.TIME_MACHINE:
+        if context_type != "time_machine" or str((payload or {}).get("context_id") or "") != _tm_ticket.entry_id:
+            return {"ok": False, "error": "invalid_time_machine_context", "source": "local", "id": track_id}
     context_id = str((payload or {}).get("context_id") or "").strip()
     context_title = str((payload or {}).get("context_title") or "").strip()
     try:
@@ -9240,8 +10781,26 @@ def _local_library_play_payload(payload):
         payload.update({"source": "local", "id": track_id})
         return payload
 
-    _invalidate_tidal_stream_resolution("local-playback")
-    _invalidate_qobuz_playback("local-playback")
+    # Establish direct Local origin before touching playback or scheduling any
+    # GLib completion. Queue-sourced Local must preserve the queue's ticket.
+    if _tm_ticket is None:
+        _tm_ticket = _TM_COORDINATOR.begin_other(Origin.DIRECT, track_id)
+    elif (
+        not isinstance(_tm_ticket, PlaybackTicket)
+        or _tm_ticket.recording_id != track_id
+        or _tm_ticket.origin not in (Origin.NORMAL, Origin.DIRECT, Origin.TIME_MACHINE)
+        or not _TM_COORDINATOR.is_current(_tm_ticket)
+        or (_tm_ticket.origin == Origin.TIME_MACHINE and not _tm_ticket.entry_id)
+    ):
+        return {"ok": False, "error": "superseded_playback", "source": "local", "id": track_id}
+
+    # Serialize provider invalidation with ownership changes. A superseded
+    # direct request must never cancel a newer TIDAL/Qobuz resolution.
+    def _invalidate_for_local():
+        _invalidate_tidal_stream_resolution("local-playback")
+        _invalidate_qobuz_playback("local-playback")
+    if not _TM_COORDINATOR.run_if_current(_tm_ticket, _invalidate_for_local):
+        return {"ok": False, "error": "superseded_playback", "source": "local", "id": track_id}
     queue_meta = PLAY_QUEUE_META_CACHE.get(track_id, {}) or {}
     artwork_url = (
         (payload or {}).get("artwork_url")
@@ -9285,79 +10844,87 @@ def _local_library_play_payload(payload):
         "cue_start_seconds": track.get("cue_start_seconds"),
         "cue_end_seconds": track.get("cue_end_seconds"),
     }
-    if context_type == "local_album" and track_ids:
-        playback_meta["track_ids"] = track_ids
-        playback_meta["current_index"] = start_index
-        playback_meta["album_id"] = context_id if context_id.startswith("local-album:") else ""
-        with _QUEUE_LOCK:
-            PLAY_QUEUE.clear()
-            ORIGINAL_QUEUE.clear()
-            PLAY_QUEUE_META_CACHE.clear()
-            cue_album_visible_from_current = False
-            try:
-                cue_album_visible_from_current = int(track.get("is_cue_track") or 0) == 1
-            except Exception:
+    # Queue reconstruction and ticket validation must be atomic
+    # against Clear All and other playback ownership changes.
+    def _update_local_queue_if_current():
+        global QUEUE_INDEX, PLAY_QUEUE_PENDING_AFTER_CONTEXT
+        if context_type == "local_album" and track_ids:
+            playback_meta["track_ids"] = track_ids
+            playback_meta["current_index"] = start_index
+            playback_meta["album_id"] = context_id if context_id.startswith("local-album:") else ""
+            with _QUEUE_LOCK:
+                PLAY_QUEUE.clear()
+                ORIGINAL_QUEUE.clear()
+                PLAY_QUEUE_META_CACHE.clear()
                 cue_album_visible_from_current = False
-            visible_track_ids = track_ids
-            visible_start_index = start_index
-            for tid in visible_track_ids:
-                ctx_track = context_tracks.get(tid)
-                if not ctx_track:
-                    continue
-                PLAY_QUEUE.append(tid)
-                PLAY_QUEUE_META_CACHE[tid] = {
+                try:
+                    cue_album_visible_from_current = int(track.get("is_cue_track") or 0) == 1
+                except Exception:
+                    cue_album_visible_from_current = False
+                visible_track_ids = track_ids
+                visible_start_index = start_index
+                for tid in visible_track_ids:
+                    ctx_track = context_tracks.get(tid)
+                    if not ctx_track:
+                        continue
+                    PLAY_QUEUE.append(tid)
+                    PLAY_QUEUE_META_CACHE[tid] = {
+                        "source": "local",
+                        "id": tid,
+                        "title": ctx_track.get("title") or "",
+                        "artist": ctx_track.get("artist") or "",
+                        "album": ctx_track.get("album") or "",
+                        "cover": artwork_url or "",
+                        "artwork_url": artwork_url or "",
+                        "duration": int(ctx_track.get("duration") or 0),
+                        "quality": "LOCAL",
+                        "is_cue_track": int(ctx_track.get("is_cue_track") or 0),
+                        "cue_start_seconds": ctx_track.get("cue_start_seconds"),
+                        "cue_end_seconds": ctx_track.get("cue_end_seconds"),
+                        "_srova_context_direct_start": True,
+                        "_srova_display_start_index": int(visible_start_index),
+                    }
+                ORIGINAL_QUEUE.extend(PLAY_QUEUE)
+                QUEUE_INDEX = max(0, min(visible_start_index, len(PLAY_QUEUE) - 1)) if PLAY_QUEUE else 0
+                if cue_album_visible_from_current:
+                    logger.info(
+                        "Local CUE album visible queue uses full album context: selected_index=%s visible_length=%s full_context_length=%s",
+                        start_index,
+                        len(PLAY_QUEUE),
+                        len(track_ids),
+                    )
+                if SHUFFLE_ON and PLAY_QUEUE:
+                    _queue_shuffle_future_after_current_locked(_queue_current_identity_locked())
+                PLAY_QUEUE_PENDING_AFTER_CONTEXT = False
+            save_queue()
+        elif context_type in ("", "local"):
+            with _QUEUE_LOCK:
+                PLAY_QUEUE.clear()
+                ORIGINAL_QUEUE.clear()
+                PLAY_QUEUE_META_CACHE.clear()
+                PLAY_QUEUE.append(track_id)
+                ORIGINAL_QUEUE.append(track_id)
+                PLAY_QUEUE_META_CACHE[track_id] = {
                     "source": "local",
-                    "id": tid,
-                    "title": ctx_track.get("title") or "",
-                    "artist": ctx_track.get("artist") or "",
-                    "album": ctx_track.get("album") or "",
+                    "id": track_id,
+                    "title": track.get("title") or "",
+                    "artist": track.get("artist") or "",
+                    "album": track.get("album") or "",
                     "cover": artwork_url or "",
                     "artwork_url": artwork_url or "",
-                    "duration": int(ctx_track.get("duration") or 0),
+                    "duration": int(track.get("duration") or 0),
                     "quality": "LOCAL",
-                    "is_cue_track": int(ctx_track.get("is_cue_track") or 0),
-                    "cue_start_seconds": ctx_track.get("cue_start_seconds"),
-                    "cue_end_seconds": ctx_track.get("cue_end_seconds"),
-                    "_srova_context_direct_start": True,
-                    "_srova_display_start_index": int(visible_start_index),
+                    "is_cue_track": int(track.get("is_cue_track") or 0),
+                    "cue_start_seconds": track.get("cue_start_seconds"),
+                    "cue_end_seconds": track.get("cue_end_seconds"),
                 }
-            ORIGINAL_QUEUE.extend(PLAY_QUEUE)
-            QUEUE_INDEX = max(0, min(visible_start_index, len(PLAY_QUEUE) - 1)) if PLAY_QUEUE else 0
-            if cue_album_visible_from_current:
-                logger.info(
-                    "Local CUE album visible queue uses full album context: selected_index=%s visible_length=%s full_context_length=%s",
-                    start_index,
-                    len(PLAY_QUEUE),
-                    len(track_ids),
-                )
-            if SHUFFLE_ON and PLAY_QUEUE:
-                _queue_shuffle_future_after_current_locked(_queue_current_identity_locked())
-            PLAY_QUEUE_PENDING_AFTER_CONTEXT = False
-        save_queue()
-    elif context_type in ("", "local"):
-        with _QUEUE_LOCK:
-            PLAY_QUEUE.clear()
-            ORIGINAL_QUEUE.clear()
-            PLAY_QUEUE_META_CACHE.clear()
-            PLAY_QUEUE.append(track_id)
-            ORIGINAL_QUEUE.append(track_id)
-            PLAY_QUEUE_META_CACHE[track_id] = {
-                "source": "local",
-                "id": track_id,
-                "title": track.get("title") or "",
-                "artist": track.get("artist") or "",
-                "album": track.get("album") or "",
-                "cover": artwork_url or "",
-                "artwork_url": artwork_url or "",
-                "duration": int(track.get("duration") or 0),
-                "quality": "LOCAL",
-                "is_cue_track": int(track.get("is_cue_track") or 0),
-                "cue_start_seconds": track.get("cue_start_seconds"),
-                "cue_end_seconds": track.get("cue_end_seconds"),
-            }
-            QUEUE_INDEX = 0
-            PLAY_QUEUE_PENDING_AFTER_CONTEXT = False
-        save_queue()
+                QUEUE_INDEX = 0
+                PLAY_QUEUE_PENDING_AFTER_CONTEXT = False
+            save_queue()
+    if not _TM_COORDINATOR.run_if_current(
+        _tm_ticket, _update_local_queue_if_current
+    ):
+        return {"ok": False, "error": "superseded_playback", "source": "local", "id": track_id}
     try:
         _local_resume_position = max(0.0, float((payload or {}).get("_resume_position") or 0))
     except Exception:
@@ -9370,7 +10937,9 @@ def _local_library_play_payload(payload):
             playback_meta.get("title") or track.get("title") or "",
         )
 
-    GLib.idle_add(lambda: play_local_test_file(real_path, file_uri, playback_meta=playback_meta))
+    GLib.idle_add(lambda ticket=_tm_ticket: play_local_test_file(
+        real_path, file_uri, playback_meta=playback_meta, _tm_ticket=ticket
+    ))
     return {
         "ok": True,
         "source": "local",
@@ -9390,7 +10959,14 @@ def _local_library_play_payload(payload):
     }
 
 
-def _play_local_context_index(index):
+def _play_local_context_index(index, _tm_ticket=None, _expected_track_id=None, _eos=None):
+    """Replay an existing Local album selection only from its owning ticket."""
+    if _tm_ticket is None:
+        _tm_ticket = _TM_COORDINATOR.current_ticket()
+    if (not isinstance(_tm_ticket, PlaybackTicket)
+            or _tm_ticket.origin not in (Origin.DIRECT, Origin.NORMAL)
+            or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        return False
     track_ids = LOCAL_PLAYBACK_CONTEXT.get("track_ids")
     if not isinstance(track_ids, list) or not track_ids:
         logger.info("Local playback context has no upcoming tracks")
@@ -9406,25 +10982,71 @@ def _play_local_context_index(index):
     if not track_id:
         logger.info("Local playback context has empty track id at index %s", idx)
         return False
-    payload = {
-        "id": track_id,
-        "track_ids": track_ids,
-        "start_index": idx,
-        "context_type": LOCAL_PLAYBACK_CONTEXT.get("context_type") or "local_album",
-        "context_id": LOCAL_PLAYBACK_CONTEXT.get("context_id") or "",
-        "context_title": LOCAL_PLAYBACK_CONTEXT.get("context_title") or "Local Library",
-    }
-    result = _local_library_play_payload(payload)
+    if _expected_track_id is not None and track_id != str(_expected_track_id):
+        return False
+
+    def context_unchanged():
+        selected = LOCAL_PLAYBACK_CONTEXT.get("track_ids")
+        return (isinstance(selected, list) and 0 <= idx < len(selected)
+                and str(selected[idx] or "").strip() == track_id
+                and str(LOCAL_PLAYBACK_CONTEXT.get("track_id") or "")
+                == _tm_ticket.recording_id)
+
+    # Local-album continuation is an intentional direct-Local handover.
+    # It must not change the normal collection merely because a stale GLib
+    # callback survived an intervening source-selection request.
+    if _eos is None:
+        new_ticket = _TM_COORDINATOR.transition_if_current(
+            _tm_ticket, Origin.DIRECT, track_id, validate=context_unchanged,
+        )
+        if new_ticket is None:
+            return False
+    def prepare_payload(selected):
+        return {
+            "id": track_id,
+            "track_ids": list(selected),
+            "start_index": idx,
+            "context_type": LOCAL_PLAYBACK_CONTEXT.get("context_type") or "local_album",
+            "context_id": LOCAL_PLAYBACK_CONTEXT.get("context_id") or "",
+            "context_title": LOCAL_PLAYBACK_CONTEXT.get("context_title") or "Local Library",
+        }
+
+    if _eos is None:
+        payload = prepare_payload(track_ids)
+    else:
+        new_ticket = None
+
+        def admit():
+            nonlocal new_ticket, payload
+            if not context_unchanged():
+                return
+            payload = prepare_payload(LOCAL_PLAYBACK_CONTEXT["track_ids"])
+            new_ticket = _TM_COORDINATOR.transition_if_current(
+                _tm_ticket, Origin.DIRECT, track_id, eos_guard=_eos,
+            )
+
+        payload = None
+        _TM_COORDINATOR.run_if_current(_tm_ticket, admit)
+        if new_ticket is None:
+            return False
+    result = _local_library_play_payload(payload, _tm_ticket=new_ticket)
     if not result.get("ok"):
         logger.warning("Local context playback failed: %s", result.get("error"))
     return False
 
 
-def play_next_local_track():
+def play_next_local_track(_tm_ticket=None, _eos=None):
+    """Schedule next Local-album item with the original ownership ticket."""
+    if _tm_ticket is None:
+        _tm_ticket = _TM_COORDINATOR.current_ticket()
+    if (not isinstance(_tm_ticket, PlaybackTicket)
+            or _tm_ticket.origin not in (Origin.DIRECT, Origin.NORMAL)
+            or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        return False
     track_ids = LOCAL_PLAYBACK_CONTEXT.get("track_ids")
     if not isinstance(track_ids, list) or not track_ids:
         logger.info("Local playback has no continuation context")
-        return
+        return False
     try:
         current_index = int(LOCAL_PLAYBACK_CONTEXT.get("current_index", 0) or 0)
     except Exception:
@@ -9433,12 +11055,23 @@ def play_next_local_track():
     if REPEAT_MODE == "all" and next_index >= len(track_ids):
         next_index = 0
     if next_index < len(track_ids):
-        GLib.idle_add(lambda: _play_local_context_index(next_index))
-    else:
-        logger.info("End of local playback context")
+        selected_id = str(track_ids[next_index])
+        GLib.idle_add(lambda ticket=_tm_ticket, wanted=selected_id: _play_local_context_index(
+            next_index, _tm_ticket=ticket, _expected_track_id=wanted,
+            **({"_eos": _eos} if _eos is not None else {})))
+        return True
+    logger.info("End of local playback context")
+    return False
 
 
-def play_previous_local_track():
+def play_previous_local_track(_tm_ticket=None):
+    """Schedule prior Local-album item without an unbound GLib callback."""
+    if _tm_ticket is None:
+        _tm_ticket = _TM_COORDINATOR.current_ticket()
+    if (not isinstance(_tm_ticket, PlaybackTicket)
+            or _tm_ticket.origin not in (Origin.DIRECT, Origin.NORMAL)
+            or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        return False
     track_ids = LOCAL_PLAYBACK_CONTEXT.get("track_ids")
     if not isinstance(track_ids, list) or not track_ids:
         return False
@@ -9447,7 +11080,9 @@ def play_previous_local_track():
     except Exception:
         current_index = 0
     prev_index = max(0, current_index - 1)
-    GLib.idle_add(lambda: _play_local_context_index(prev_index))
+    selected_id = str(track_ids[prev_index])
+    GLib.idle_add(lambda ticket=_tm_ticket, wanted=selected_id: _play_local_context_index(
+        prev_index, _tm_ticket=ticket, _expected_track_id=wanted))
     return True
 
 
@@ -9642,122 +11277,184 @@ def _local_test_metadata(real_path):
     }
 
 
-def play_local_test_file(real_path, file_uri, _audio_ready=False, playback_meta=None):
+def play_local_test_file(real_path, file_uri, _audio_ready=False, playback_meta=None,
+                         _tm_ticket=None):
     global PLAYBACK_START_TIME, CURRENT_STREAM_INFO, LOCAL_CUE_BOUNDARY_TOKEN
     global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA, _RADIO_SCROBBLE_CURRENT_KEY
     global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+
+    if _tm_ticket is None:
+        if _audio_ready:
+            logger.info("Rejecting local DAC continuation without original ticket")
+            return False
+        request_id = str((playback_meta or {}).get("track_id") or
+                         _local_test_metadata(real_path).get("track_id") or "")
+        if not request_id:
+            return False
+        _tm_ticket = _TM_COORDINATOR.begin_other(Origin.DIRECT, request_id)
+    if (not isinstance(_tm_ticket, PlaybackTicket)
+            or _tm_ticket.origin not in (Origin.NORMAL, Origin.DIRECT, Origin.TIME_MACHINE)
+            or not _TM_COORDINATOR.is_current(_tm_ticket)
+            or (_tm_ticket.origin == Origin.TIME_MACHINE and not _tm_ticket.entry_id)):
+        logger.info("Discarding stale local playback request")
+        return False
 
     if not _audio_ready:
         try:
             audio_configured = _ensure_audio_output_for_playback("local test playback")
         except AudioOutputUnavailable:
+            if _tm_ticket.origin == Origin.TIME_MACHINE:
+                _tm_report_local_handover_failure(_tm_ticket)
             return False
         if audio_configured:
             GLib.timeout_add(
                 1500,
-                lambda: play_local_test_file(
-                    real_path, file_uri, _audio_ready=True, playback_meta=playback_meta
+                lambda ticket=_tm_ticket: play_local_test_file(
+                    real_path, file_uri, _audio_ready=True,
+                    playback_meta=playback_meta, _tm_ticket=ticket
                 )
             )
             return False
-
-    if _audio_ready:
+    else:
         try:
             _require_audio_output_for_playback("local test playback")
         except AudioOutputUnavailable:
+            if _tm_ticket.origin == Origin.TIME_MACHINE:
+                _tm_report_local_handover_failure(_tm_ticket)
             return False
 
-    player = APP_INSTANCE.player
-    _set_player_live_radio_mode(player, False)
-
-    try:
-        cancel_scrobble()
-    except Exception:
-        pass
-
-    if RADIO_MODE:
-        _cancel_pending_radio_start()
-        _METADATA_REGISTRY.detach()
-        _set_radio_switching_guard()
-        CURRENT_RADIO_METADATA = {}
-        _RADIO_SCROBBLE_CURRENT_KEY = None
-        _set_current_radio_artwork({})
-        RADIO_MODE = False
-        CURRENT_RADIO = None
-        _set_player_live_radio_mode(player, False)
-
-    try:
-        player.stop()
-    except Exception as e:
-        logger.debug("Local test stop before load failed: %s", e)
-
+    # Metadata probing remains outside the coordinator lock. The final audio
+    # effect, all shared context writes, and timer creation are serialized.
     meta = dict(_local_test_metadata(real_path))
     if playback_meta:
         meta.update({k: v for k, v in playback_meta.items() if v is not None})
-    CURRENT_STREAM_INFO["sample_rate"] = meta.get("sample_rate")
-    CURRENT_STREAM_INFO["bit_depth"] = meta.get("bit_depth")
-    CURRENT_STREAM_INFO["codec"] = meta.get("codec") or _local_test_codec(real_path)
-    CURRENT_STREAM_INFO["channels"] = meta.get("channels")
-    for key in ("observed_sample_rate", "observed_bit_depth",
-                "output_sample_rate", "output_bit_depth", "output_channels"):
-        CURRENT_STREAM_INFO.pop(key, None)
+    if str(meta.get("track_id") or "") != _tm_ticket.recording_id:
+        logger.warning("Rejected local identity mismatch at audio handover")
+        if _tm_ticket.origin == Origin.TIME_MACHINE:
+            _tm_report_local_handover_failure(_tm_ticket)
+        return False
 
-    _set_local_playback_context(meta)
-    PAUSED_PLAYBACK_POSITION = 0.0
-    PAUSED_PLAYBACK_TRACK_ID = None
+    def _commit_local():
+        global PLAYBACK_START_TIME, LOCAL_CUE_BOUNDARY_TOKEN
+        global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA, _RADIO_SCROBBLE_CURRENT_KEY
+        global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+        player = APP_INSTANCE.player
+        _set_player_live_radio_mode(player, False)
+        try:
+            cancel_scrobble()
+        except Exception:
+            pass
+        if RADIO_MODE:
+            _cancel_pending_radio_start()
+            _METADATA_REGISTRY.detach()
+            _set_radio_switching_guard()
+            CURRENT_RADIO_METADATA = {}
+            _RADIO_SCROBBLE_CURRENT_KEY = None
+            _set_current_radio_artwork({})
+            RADIO_MODE = False
+            CURRENT_RADIO = None
+            _set_player_live_radio_mode(player, False)
+        try:
+            player.stop()
+        except Exception as exc:
+            logger.debug("Local stop before load failed: %s", exc)
 
-    PLAYBACK_START_TIME = time.time()
-    _cancel_idle_release()
-    logger.info("Local test playback: %s", real_path)
-    try:
-        # Rust/native transport needs a file:// locator, but it currently opens
-        # percent-encoded Path.as_uri() paths literally. Use an unescaped local
-        # file URI for native playback while keeping file_uri for API/UI payloads.
-        player.load("file://" + real_path)
-        player.play()
-        _arm_active_queue_auto_advance()
+        CURRENT_STREAM_INFO["sample_rate"] = meta.get("sample_rate")
+        CURRENT_STREAM_INFO["bit_depth"] = meta.get("bit_depth")
+        CURRENT_STREAM_INFO["codec"] = meta.get("codec") or _local_test_codec(real_path)
+        CURRENT_STREAM_INFO["channels"] = meta.get("channels")
+        for key in ("observed_sample_rate", "observed_bit_depth",
+                    "output_sample_rate", "output_bit_depth", "output_channels"):
+            CURRENT_STREAM_INFO.pop(key, None)
+        _set_local_playback_context(meta)
+        PAUSED_PLAYBACK_POSITION = 0.0
+        PAUSED_PLAYBACK_TRACK_ID = None
+        PLAYBACK_START_TIME = time.time()
+        _cancel_idle_release()
+        logger.info("Local test playback: %s", real_path)
         try:
-            cue_start = float(meta.get("cue_start_seconds") or 0)
-        except Exception:
-            cue_start = 0.0
-        try:
-            cue_end = float(meta.get("cue_end_seconds") or 0)
-        except Exception:
-            cue_end = 0.0
-        LOCAL_CUE_BOUNDARY_TOKEN += 1
-        cue_token = LOCAL_CUE_BOUNDARY_TOKEN
-        if cue_start > 0 and hasattr(player, "seek"):
-            GLib.timeout_add(80, lambda: _seek_local_cue_start(cue_token, cue_start))
-        if cue_end > cue_start:
-            GLib.timeout_add(500, lambda: _monitor_local_cue_boundary(cue_token, cue_end))
+            # Keep V2.1's native transport file locator unchanged.
+            if player.load("file://" + real_path) is False:
+                return False
+            if player.play() is False:
+                return False
+            if "_TM_EOS_GATE" in globals():
+                _TM_EOS_GATE.bind(player, _tm_ticket)
+            if "_tm_full_listen_arm" in globals():
+                _tm_full_listen_arm(_tm_ticket, player, metadata=meta, source="local")
+            if _tm_ticket.origin == Origin.TIME_MACHINE:
+                _disarm_queue_auto_advance("time-machine-local")
+            else:
+                _arm_active_queue_auto_advance()
+            try:
+                cue_start = float(meta.get("cue_start_seconds") or 0)
+            except Exception:
+                cue_start = 0.0
+            try:
+                cue_end = float(meta.get("cue_end_seconds") or 0)
+            except Exception:
+                cue_end = 0.0
+            LOCAL_CUE_BOUNDARY_TOKEN += 1
+            cue_token = LOCAL_CUE_BOUNDARY_TOKEN
+            if cue_start > 0 and hasattr(player, "seek"):
+                GLib.timeout_add(
+                    80, lambda ticket=_tm_ticket: _seek_local_cue_start(
+                        cue_token, cue_start, _tm_ticket=ticket
+                    )
+                )
+            if cue_end > cue_start:
+                GLib.timeout_add(
+                    500, lambda ticket=_tm_ticket: _monitor_local_cue_boundary(
+                        cue_token, cue_end, _tm_ticket=ticket
+                    )
+                )
+            try:
+                resume_position = max(0.0, float(meta.get("_resume_position") or 0))
+            except Exception:
+                resume_position = 0.0
+            if resume_position > 0 and hasattr(player, "seek"):
+                _set_playback_clock_position(resume_position)
+                delay_ms = 950 if cue_start > 0 else 700
+                GLib.timeout_add(
+                    delay_ms,
+                    lambda pos=resume_position, ticket=_tm_ticket: (
+                        _TM_COORDINATOR.run_if_current(
+                            ticket, lambda: _seek_resume_position(pos)
+                        ) and False
+                    ),
+                )
+                logger.info(
+                    "Local clean reload resume seek scheduled: %.3fs cue_start=%.3fs title=%s",
+                    resume_position, cue_start, meta.get("title") or "",
+                )
+            try:
+                start_current_scrobble(
+                    build_current_scrobble_track("local"), PLAYBACK_START_TIME
+                )
+            except Exception as exc:
+                logger.debug("schedule local scrobble failed: %s", exc)
+            return True
+        except Exception as exc:
+            logger.warning("Local test playback failed: %s", exc)
+            return False
 
-        try:
-            _local_resume_position = max(0.0, float(meta.get("_resume_position") or 0))
-        except Exception:
-            _local_resume_position = 0.0
-        if _local_resume_position > 0 and hasattr(player, "seek"):
-            _set_playback_clock_position(_local_resume_position)
-            _resume_delay_ms = 950 if cue_start > 0 else 700
-            GLib.timeout_add(_resume_delay_ms, lambda pos=_local_resume_position: _seek_resume_position(pos))
-            logger.info(
-                "Local clean reload resume seek scheduled: %.3fs cue_start=%.3fs title=%s",
-                _local_resume_position,
-                cue_start,
-                meta.get("title") or "",
-            )
-        try:
-            start_current_scrobble(
-                build_current_scrobble_track("local"),
-                PLAYBACK_START_TIME
-            )
-        except Exception as se:
-            logger.debug("schedule local scrobble failed: %s", se)
-    except Exception as e:
-        logger.warning("Local test playback failed: %s", e)
+    if _tm_ticket.origin == Origin.TIME_MACHINE:
+        committed = _time_machine_transport_planner().commit_if_current(_tm_ticket, _commit_local)
+    else:
+        committed = _TM_COORDINATOR.commit_if_current(_tm_ticket, _commit_local)
+    if not committed:
+        logger.info("Discarding rejected or superseded Local player handover")
+        if _tm_ticket.origin == Origin.TIME_MACHINE:
+            _tm_report_local_handover_failure(_tm_ticket)
     return False
 
 
-def _seek_local_cue_start(token, start_seconds):
+
+
+def _seek_local_cue_start(token, start_seconds, _tm_ticket=None):
+    if (not isinstance(_tm_ticket, PlaybackTicket)
+            or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        return False
     if _radio_context_active():
         logger.info("SEEK SKIPPED for radio live stream")
         return False
@@ -9767,70 +11464,77 @@ def _seek_local_cue_start(token, start_seconds):
         player = APP_INSTANCE.player
         if not hasattr(player, "seek"):
             return False
-
         try:
             before = _player_position_seconds(player)
         except Exception:
             before = 0.0
-
-        try:
-            if hasattr(player, "pause"):
-                player.pause()
-        except Exception as pe:
-            logger.debug("Local CUE pre-seek pause failed: %s", pe)
+        if hasattr(player, "pause"):
+            def pause_player():
+                try:
+                    player.pause()
+                except Exception as exc:
+                    logger.debug("Local CUE pre-seek pause failed: %s", exc)
+            if not _TM_COORDINATOR.run_if_current(_tm_ticket, pause_player):
+                return False
 
         def _do_cue_seek():
             if int(token) != int(LOCAL_CUE_BOUNDARY_TOKEN):
                 return False
-            try:
+            def seek_player():
                 try:
-                    player.seek(float(start_seconds))
-                except Exception:
-                    player.seek(int(float(start_seconds)))
-                try:
-                    mid = _player_position_seconds(player)
-                except Exception:
-                    mid = 0.0
-                logger.info(
-                    "Local CUE seek issued: %.3fs before=%.3f mid=%.3f",
-                    float(start_seconds),
-                    before,
-                    mid,
-                )
-            except Exception as se:
-                logger.debug("Local CUE seek failed: %s", se)
+                    try:
+                        player.seek(float(start_seconds))
+                    except Exception:
+                        player.seek(int(float(start_seconds)))
+                    try:
+                        mid = _player_position_seconds(player)
+                    except Exception:
+                        mid = 0.0
+                    logger.info(
+                        "Local CUE seek issued: %.3fs before=%.3f mid=%.3f",
+                        float(start_seconds), before, mid
+                    )
+                except Exception as exc:
+                    logger.debug("Local CUE seek failed: %s", exc)
+            if not _TM_COORDINATOR.run_if_current(_tm_ticket, seek_player):
                 return False
 
             def _resume_after_cue_seek():
                 if int(token) != int(LOCAL_CUE_BOUNDARY_TOKEN):
                     return False
-                try:
-                    if hasattr(player, "play"):
-                        player.play()
+                def resume_player():
                     try:
-                        after = _player_position_seconds(player)
-                    except Exception:
-                        after = 0.0
-                    logger.info(
-                        "Local CUE post-seek resume: %.3fs after=%.3f playing=%s",
-                        float(start_seconds),
-                        after,
-                        bool(player.is_playing()) if hasattr(player, "is_playing") else None,
-                    )
-                except Exception as re:
-                    logger.debug("Local CUE post-seek resume failed: %s", re)
+                        if hasattr(player, "play"):
+                            player.play()
+                        try:
+                            after = _player_position_seconds(player)
+                        except Exception:
+                            after = 0.0
+                        logger.info(
+                            "Local CUE post-seek resume: %.3fs after=%.3f playing=%s",
+                            float(start_seconds), after,
+                            bool(player.is_playing()) if hasattr(player, "is_playing") else None
+                        )
+                    except Exception as exc:
+                        logger.debug("Local CUE post-seek resume failed: %s", exc)
+                cue_resumed = _TM_COORDINATOR.run_if_current(_tm_ticket, resume_player)
+                if cue_resumed and "_tm_full_listen_cue_ready" in globals():
+                    _tm_full_listen_cue_ready(_tm_ticket, player, cue_token=token)
                 return False
-
             GLib.timeout_add(700, _resume_after_cue_seek)
             return False
-
         GLib.timeout_add(150, _do_cue_seek)
-    except Exception as e:
-        logger.debug("Local CUE seek scheduling failed: %s", e)
+    except Exception as exc:
+        logger.debug("Local CUE seek scheduling failed: %s", exc)
     return False
 
 
-def _monitor_local_cue_boundary(token, end_seconds):
+
+
+def _monitor_local_cue_boundary(token, end_seconds, _tm_ticket=None):
+    if (not isinstance(_tm_ticket, PlaybackTicket)
+            or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        return False
     if int(token) != int(LOCAL_CUE_BOUNDARY_TOKEN):
         return False
     if not _is_local_playback_context():
@@ -9846,21 +11550,45 @@ def _monitor_local_cue_boundary(token, end_seconds):
         is_playing = bool(player.is_playing()) if hasattr(player, "is_playing") else False
         if not is_playing:
             return True
-        position = float(player.get_position()) if hasattr(player, "get_position") else 0.0
+        position = _player_position_seconds(player)
     except Exception:
         return True
     if position >= float(end_seconds) - 0.25:
+        # This is the established CUE boundary monitor; authenticate source,
+        # generation and native EOS binding BEFORE sealing a listen certificate.
+        binding = (_TM_EOS_GATE.snapshot() if "_TM_EOS_GATE" in globals() else None)
+        if ("_tm_full_listen_complete" in globals()
+                and binding is not None and binding.ticket == _tm_ticket
+                and binding.player is player
+                and binding.native_epoch == player._rust.get_media_epoch()):
+            _TM_COORDINATOR.run_if_current(
+                _tm_ticket,
+                lambda: (_tm_full_listen_complete(_tm_ticket, player=player, boundary="local_cue_boundary", expected_epoch=binding.native_epoch) if int(token) == int(LOCAL_CUE_BOUNDARY_TOKEN) else False),
+            )
         logger.info("Local CUE boundary reached: %.3fs", float(end_seconds))
-        if _local_cue_has_continuation():
-            play_next_track()
+        if _tm_ticket.origin == Origin.TIME_MACHINE:
+            # Do not consult normal Repeat/Shuffle or queue context. Run the
+            # planner after returning to GLib; it enforces committed ownership.
+            GLib.idle_add(lambda ticket=_tm_ticket: (
+                _time_machine_transport_planner().advance(ticket, natural_end=True), False
+            )[1])
+        elif _local_cue_has_continuation():
+            # The EOS dispatcher will take over ticket-bound successor dispatch
+            # in the next stage; this guard prevents a stale boundary from
+            # scheduling an advance for a superseded recording.
+            _TM_COORDINATOR.run_if_current(_tm_ticket, play_next_track)
         else:
-            try:
-                player.stop()
-            except Exception:
-                pass
-            _reset_idle_playback_context()
+            def stop_cue():
+                try:
+                    player.stop()
+                except Exception:
+                    pass
+                _reset_idle_playback_context()
+            _TM_COORDINATOR.stop_if_current(_tm_ticket, stop_cue)
         return False
     return True
+
+
 
 
 def _local_cue_has_continuation():
@@ -9896,6 +11624,24 @@ def _complete_qobuz_test_play(
     global PAUSED_PIPELINE_RELEASED
     global _QOBUZ_ACTIVE_TRACK_ID, _QOBUZ_ACTIVE_FORMAT_ID
     global _QOBUZ_ACTIVE_QUEUE_ID
+
+    request = (_queue_context or {}).get("_qobuz_eos_request")
+
+    def retire_eos_reservation(reason):
+        if request is not None:
+            _clear_qobuz_replacement_pending(
+                reason, request_id=request, generation=token,
+            )
+
+    if not _tm_qobuz_queue_ticket_current(_queue_context):
+        logger.info("Qobuz completion rejected: playback generation superseded")
+        retire_eos_reservation("qobuz-eos-completion-superseded")
+        return False
+
+    _tm_qobuz_ticket = (
+        (_queue_context or {}).get("_tm_ticket")
+        if isinstance(_queue_context, dict) else None
+    )
 
     replacement_target_queue_id = str(
         (_queue_context or {}).get("queue_id")
@@ -9958,6 +11704,7 @@ def _complete_qobuz_test_play(
             generation=token,
             target_queue_id=replacement_target_queue_id,
         )
+        _tm_qobuz_settle_unavailable(_queue_context)
         return False
 
     audio_overlap = (
@@ -9983,6 +11730,7 @@ def _complete_qobuz_test_play(
             generation=token,
             target_queue_id=replacement_target_queue_id,
         )
+        _tm_qobuz_settle_unavailable(_queue_context)
         return False
 
     if not _audio_ready:
@@ -10072,6 +11820,7 @@ def _complete_qobuz_test_play(
                 generation=token,
                 target_queue_id=replacement_target_queue_id,
             )
+            _tm_qobuz_settle_unavailable(_queue_context)
             return False
 
         if configured:
@@ -10112,7 +11861,13 @@ def _complete_qobuz_test_play(
                 generation=token,
                 target_queue_id=replacement_target_queue_id,
             )
+            _tm_qobuz_settle_unavailable(_queue_context)
             return False
+
+    if not _tm_qobuz_queue_ticket_current(_queue_context):
+        logger.info("Qobuz handover rejected after DAC wait: generation superseded")
+        retire_eos_reservation("qobuz-eos-dac-handover-superseded")
+        return False
 
     if _queue_context is not None and not _qobuz_queue_context_matches(
         _queue_context
@@ -10243,180 +11998,268 @@ def _complete_qobuz_test_play(
             delivery,
             _q10b_timed_segment_fetch,
         )
-        local_uri = server.publish(resource)
+        def _tm_apply_qobuz_handover():
+            global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA
+            global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+            global PAUSED_PIPELINE_RELEASED
+            global _QOBUZ_ACTIVE_TRACK_ID, _QOBUZ_ACTIVE_FORMAT_ID, _QOBUZ_ACTIVE_QUEUE_ID
+            if ((_queue_context or {}).get("_queue_committed")
+                    and not _qobuz_queue_context_matches(_queue_context)):
+                return False
+            local_uri = server.publish(resource)
 
-        logger.info(
-            "Q10B latency loopback PUBLISHED: "
-            "track_id=%s port=%s",
-            track_id,
-            server.port,
-        )
-
-        _invalidate_tidal_stream_resolution("qobuz-playback")
-        _disarm_queue_auto_advance("qobuz-playback")
-        _clear_local_playback_context()
-        cancel_scrobble()
-
-        if RADIO_MODE:
-            _cancel_pending_radio_start()
-            _METADATA_REGISTRY.detach()
-            _set_radio_switching_guard()
-            CURRENT_RADIO_METADATA = {}
-            _set_current_radio_artwork({})
-            RADIO_MODE = False
-            CURRENT_RADIO = None
-
-        player = APP_INSTANCE.player
-        _set_player_live_radio_mode(player, False)
-
-        PAUSED_PLAYBACK_POSITION = 0.0
-        PAUSED_PLAYBACK_TRACK_ID = None
-        PAUSED_PIPELINE_RELEASED = False
-
-        _arm_qobuz_hardware_clock_commit(
-            token,
-            replacement_target_queue_id,
-            scrobble=bool((_queue_context or {}).get("queue_id")),
-        )
-        _cancel_idle_release()
-
-        # Existing Rust/GStreamer engine remains the sole audio engine.
-        logger.info(
-            "Q10B latency player.load START: track_id=%s",
-            track_id,
-        )
-        _q10b_load_t0 = time.monotonic()
-        player.load(local_uri)
-        logger.info(
-            "Q10B latency player.load DONE: "
-            "track_id=%s elapsed_ms=%.1f",
-            track_id,
-            (time.monotonic() - _q10b_load_t0) * 1000.0,
-        )
-
-        logger.info(
-            "Q10B latency player.play START: track_id=%s",
-            track_id,
-        )
-        _q10b_play_t0 = time.monotonic()
-        player.play()
-        logger.info(
-            "Q10B latency player.play DONE: "
-            "track_id=%s elapsed_ms=%.1f",
-            track_id,
-            (time.monotonic() - _q10b_play_t0) * 1000.0,
-        )
-
-        CURRENT_STREAM_INFO["sample_rate"] = int(delivery.sample_rate)
-        CURRENT_STREAM_INFO["bit_depth"] = int(delivery.bit_depth)
-        CURRENT_STREAM_INFO["codec"] = "FLAC"
-        CURRENT_STREAM_INFO["channels"] = int(delivery.channels)
-
-        for key in (
-            "observed_sample_rate",
-            "observed_bit_depth",
-            "output_sample_rate",
-            "output_bit_depth",
-            "output_channels",
-            "radio_observed_sample_rate",
-            "radio_observed_bit_depth",
-            "radio_observed_output_sample_rate",
-            "radio_observed_output_bit_depth",
-            "radio_observed_rate_confidence",
-        ):
-            CURRENT_STREAM_INFO.pop(key, None)
-
-        duration = (
-            int(round(
-                float(delivery.total_samples) /
-                float(delivery.sample_rate)
-            ))
-            if int(delivery.sample_rate) > 0
-            else 0
-        )
-
-        queue_meta = dict((_queue_context or {}).get("meta") or {})
-        queue_id = str(
-            (_queue_context or {}).get("queue_id") or ""
-        ).strip()
-
-        try:
-            queue_duration = int(float(queue_meta.get("duration") or 0))
-        except Exception:
-            queue_duration = 0
-
-        CURRENT_CONTEXT.update({
-            "track_id": queue_id or str(track_id),
-            "title": str(queue_meta.get("title") or "") if queue_id else None,
-            "artist": str(queue_meta.get("artist") or "") if queue_id else None,
-            "artist_id": str(queue_meta.get("artist_id") or "") if queue_id else None,
-            "cover": (
-                str(
-                    queue_meta.get("cover")
-                    or queue_meta.get("artwork_url")
-                    or ""
-                )
-                if queue_id else None
-            ),
-            "duration": queue_duration or duration,
-            "album": str(queue_meta.get("album") or "") if queue_id else None,
-            "album_id": str(queue_meta.get("album_id") or "") if queue_id else None,
-            "context_title": (
-                str(queue_meta.get("context_title") or "Play Queue")
-                if queue_id else "Qobuz Q4 Playback Proof"
-            ),
-            "context_type": (
-                str(queue_meta.get("context_type") or "qobuz_queue")
-                if queue_id else "qobuz_q4_test"
-            ),
-            "context_id": (
-                str(queue_meta.get("context_id") or "queue")
-                if queue_id else None
-            ),
-        })
-
-        with _QOBUZ_PLAYBACK_BRIDGE_LOCK:
-            _QOBUZ_ACTIVE_TRACK_ID = str(track_id)
-            _QOBUZ_ACTIVE_FORMAT_ID = int(format_id)
-            _QOBUZ_ACTIVE_QUEUE_ID = queue_id or None
-
-        if _replacement_request is not None:
-            _arm_qobuz_replacement_hardware_commit(
-                _replacement_request,
-                replacement_target_queue_id,
-                token,
+            logger.info(
+                "Q10B latency loopback PUBLISHED: "
+                "track_id=%s port=%s",
+                track_id,
+                server.port,
             )
 
-        if queue_id:
-            _arm_active_queue_auto_advance()
+            _invalidate_tidal_stream_resolution("qobuz-playback")
+            _disarm_queue_auto_advance("qobuz-playback")
+            _clear_local_playback_context()
+            cancel_scrobble()
 
-        logger.info(
-            "Qobuz Q4 playback loaded: track_id=%s format_id=%s "
-            "sample_rate=%s bit_depth=%s channels=%s "
-            "loopback_host=127.0.0.1 loopback_port=%s",
-            track_id,
-            format_id,
-            int(delivery.sample_rate),
-            int(delivery.bit_depth),
-            int(delivery.channels),
-            server.port,
-        )
+            if RADIO_MODE:
+                _cancel_pending_radio_start()
+                _METADATA_REGISTRY.detach()
+                _set_radio_switching_guard()
+                CURRENT_RADIO_METADATA = {}
+                _set_current_radio_artwork({})
+                RADIO_MODE = False
+                CURRENT_RADIO = None
+
+            player = APP_INSTANCE.player
+            _set_player_live_radio_mode(player, False)
+
+            PAUSED_PLAYBACK_POSITION = 0.0
+            PAUSED_PLAYBACK_TRACK_ID = None
+            PAUSED_PIPELINE_RELEASED = False
+
+            _arm_qobuz_hardware_clock_commit(
+                token,
+                replacement_target_queue_id,
+                scrobble=bool((_queue_context or {}).get("queue_id")),
+                playback_ticket=_tm_qobuz_ticket,
+            )
+            _cancel_idle_release()
+
+            # Existing Rust/GStreamer engine remains the sole audio engine.
+            logger.info(
+                "Q10B latency player.load START: track_id=%s",
+                track_id,
+            )
+            _q10b_load_t0 = time.monotonic()
+            load_result = player.load(local_uri)
+            if load_result is False:
+                return False
+            logger.info(
+                "Q10B latency player.load DONE: "
+                "track_id=%s elapsed_ms=%.1f",
+                track_id,
+                (time.monotonic() - _q10b_load_t0) * 1000.0,
+            )
+
+            logger.info(
+                "Q10B latency player.play START: track_id=%s",
+                track_id,
+            )
+            _q10b_play_t0 = time.monotonic()
+            play_result = player.play()
+            if play_result is False:
+                return False
+            if _tm_qobuz_ticket is not None and "_TM_EOS_GATE" in globals():
+                _TM_EOS_GATE.bind(player, _tm_qobuz_ticket)
+            logger.info(
+                "Q10B latency player.play DONE: "
+                "track_id=%s elapsed_ms=%.1f",
+                track_id,
+                (time.monotonic() - _q10b_play_t0) * 1000.0,
+            )
+
+            CURRENT_STREAM_INFO["sample_rate"] = int(delivery.sample_rate)
+            CURRENT_STREAM_INFO["bit_depth"] = int(delivery.bit_depth)
+            CURRENT_STREAM_INFO["codec"] = "FLAC"
+            CURRENT_STREAM_INFO["channels"] = int(delivery.channels)
+
+            for key in (
+                "observed_sample_rate",
+                "observed_bit_depth",
+                "output_sample_rate",
+                "output_bit_depth",
+                "output_channels",
+                "radio_observed_sample_rate",
+                "radio_observed_bit_depth",
+                "radio_observed_output_sample_rate",
+                "radio_observed_output_bit_depth",
+                "radio_observed_rate_confidence",
+            ):
+                CURRENT_STREAM_INFO.pop(key, None)
+
+            duration = (
+                int(round(
+                    float(delivery.total_samples) /
+                    float(delivery.sample_rate)
+                ))
+                if int(delivery.sample_rate) > 0
+                else 0
+            )
+
+            queue_meta = dict((_queue_context or {}).get("meta") or {})
+            queue_id = str(
+                (_queue_context or {}).get("queue_id") or ""
+            ).strip()
+
+            try:
+                queue_duration = int(float(queue_meta.get("duration") or 0))
+            except Exception:
+                queue_duration = 0
+
+            tm_original_request = (
+                (_queue_context or {}).get("_tm_original_request")
+                if isinstance(_queue_context, dict) else None
+            )
+            CURRENT_CONTEXT.update({
+                "track_id": queue_id or str(track_id),
+                "title": str(queue_meta.get("title") or "") if queue_id else None,
+                "artist": str(queue_meta.get("artist") or "") if queue_id else None,
+                "artist_id": str(queue_meta.get("artist_id") or "") if queue_id else None,
+                "cover": (
+                    str(
+                        queue_meta.get("cover")
+                        or queue_meta.get("artwork_url")
+                        or ""
+                    )
+                    if queue_id else None
+                ),
+                "duration": queue_duration or duration,
+                "album": str(queue_meta.get("album") or "") if queue_id else None,
+                "album_id": str(queue_meta.get("album_id") or "") if queue_id else None,
+                "context_title": (
+                    str(queue_meta.get("context_title") or "Play Queue")
+                    if queue_id else "Qobuz Q4 Playback Proof"
+                ),
+                "context_type": (
+                    str(queue_meta.get("context_type") or "qobuz_queue")
+                    if queue_id else "qobuz_q4_test"
+                ),
+                "context_id": (
+                    str(queue_meta.get("context_id") or "queue")
+                    if queue_id else None
+                ),
+            })
+
+            if tm_original_request is not None:
+                CURRENT_CONTEXT.update({
+                    "track_id": tm_original_request.recording_id,
+                    "title": str(queue_meta.get("title") or ""),
+                    "artist": str(queue_meta.get("artist") or ""),
+                    "artist_id": "",
+                    "album": str(queue_meta.get("album") or ""),
+                    "album_id": "",
+                    "cover": str(queue_meta.get("cover") or queue_meta.get("artwork_url") or ""),
+                    "context_title": "The Listening Room",
+                    "context_type": "time_machine",
+                    "context_id": tm_original_request.entry_id,
+                })
+
+            if "_tm_full_listen_arm" in globals():
+                _tm_full_listen_arm(
+                    _tm_qobuz_ticket, player, source="qobuz",
+                    metadata={**queue_meta, "source": "qobuz",
+                              "provider_track_id": str(track_id),
+                              "duration": duration},
+                    end=(float(delivery.total_samples) / float(delivery.sample_rate)
+                         if int(delivery.sample_rate) > 0 else None),
+                )
+
+            with _QOBUZ_PLAYBACK_BRIDGE_LOCK:
+                _QOBUZ_ACTIVE_TRACK_ID = str(track_id)
+                _QOBUZ_ACTIVE_FORMAT_ID = int(format_id)
+                _QOBUZ_ACTIVE_QUEUE_ID = queue_id or None
+
+            if _replacement_request is not None:
+                _arm_qobuz_replacement_hardware_commit(
+                    _replacement_request,
+                    replacement_target_queue_id,
+                    token,
+                )
+
+            if queue_id:
+                _arm_active_queue_auto_advance()
+
+            logger.info(
+                "Qobuz Q4 playback loaded: track_id=%s format_id=%s "
+                "sample_rate=%s bit_depth=%s channels=%s "
+                "loopback_host=127.0.0.1 loopback_port=%s",
+                track_id,
+                format_id,
+                int(delivery.sample_rate),
+                int(delivery.bit_depth),
+                int(delivery.channels),
+                server.port,
+            )
+            return True
+
+        if _tm_qobuz_ticket is not None:
+            tm_original = (
+                (_queue_context or {}).get("_tm_original_request")
+                if isinstance(_queue_context, dict) else None
+            )
+            if tm_original is not None:
+                accepted = _time_machine_transport_planner().commit_if_current(
+                    _tm_qobuz_ticket, _tm_apply_qobuz_handover
+                )
+            else:
+                accepted = _TM_COORDINATOR.commit_if_current(
+                    _tm_qobuz_ticket, _tm_apply_qobuz_handover
+                )
+            if not accepted:
+                # Retire only this resolution's resource. A newer owner
+                # may already be using the shared loopback server.
+                try:
+                    resource.invalidate()
+                except Exception:
+                    pass
+                if tm_original is not None:
+                    _tm_qobuz_settle_unavailable(_queue_context)
+                if request is not None:
+                    retire_eos_reservation("qobuz-eos-handover-rejected")
+                    _clear_qobuz_hardware_clock_pending(
+                        "qobuz-eos-handover-rejected",
+                        generation=token,
+                        target_queue_id=replacement_target_queue_id,
+                    )
+                logger.info("Qobuz publication/play rejected or native start failed")
+                return False
+        else:
+            # Existing Q4 direct and legacy Q5 isolated contracts remain
+            # unchanged until direct-source ingress receives its own ticket.
+            _tm_apply_qobuz_handover()
     except Exception as exc:
         if resource is not None:
             try:
                 resource.invalidate()
             except Exception:
                 pass
-        if server is not None:
+        # The TLR resource may have been superseded by a newer
+        # publication. Never invalidate the shared server on its behalf.
+        tm_original_failure = (
+            isinstance(_queue_context, dict)
+            and _queue_context.get("_tm_original_request") is not None
+        )
+        if server is not None and not tm_original_failure:
             try:
                 server.invalidate()
             except Exception:
                 pass
 
-        with _QOBUZ_PLAYBACK_BRIDGE_LOCK:
-            _QOBUZ_ACTIVE_TRACK_ID = None
-            _QOBUZ_ACTIVE_FORMAT_ID = None
-            _QOBUZ_ACTIVE_QUEUE_ID = None
+        if (not tm_original_failure
+                or _TM_COORDINATOR.is_current(_tm_qobuz_ticket)):
+            with _QOBUZ_PLAYBACK_BRIDGE_LOCK:
+                _QOBUZ_ACTIVE_TRACK_ID = None
+                _QOBUZ_ACTIVE_FORMAT_ID = None
+                _QOBUZ_ACTIVE_QUEUE_ID = None
 
         logger.warning(
             "Qobuz Q4 playback handoff failed safely: "
@@ -10435,12 +12278,16 @@ def _complete_qobuz_test_play(
             generation=token,
             target_queue_id=replacement_target_queue_id,
         )
+        _tm_qobuz_settle_unavailable(_queue_context)
 
     return False
 
 
 def _qobuz_test_play_payload(payload, _queue_context=None):
     """Schedule authenticated Qobuz playback through the Q4 bridge."""
+    if not _tm_qobuz_queue_ticket_current(_queue_context):
+        return {"ok": False, "source": "qobuz", "error": "superseded_generation"}
+
     if not isinstance(payload, dict):
         return {
             "ok": False,
@@ -10487,45 +12334,106 @@ def _qobuz_test_play_payload(payload, _queue_context=None):
             "error": "qobuz_resolution_busy",
         }
 
+    if _queue_context is None:
+        # Q4 direct selection is deliberately outside the normal Play Queue.
+        # The intent is admitted only after validation and resolver capacity
+        # are established, but before invalidating previous provider/audio.
+        recording_id = "qobuz:" + str(track_id)
+        ticket = _TM_COORDINATOR.begin_other(Origin.DIRECT, recording_id)
+        _queue_context = {
+            "_tm_generation_required": True,
+            "_tm_direct_proof": True,
+            "_tm_direct_recording_id": recording_id,
+            "_tm_ticket": ticket,
+        }
+
     replacement_target_queue_id = str(
         (_queue_context or {}).get("queue_id")
         or ("qobuz:" + str(track_id))
     ).strip()
 
-    replacing_active = _qobuz_playback_is_active()
-    replacement_request = _prepare_qobuz_replacement_pending(
-        replacement_target_queue_id,
-        "qobuz-track-replacement",
-    )
+    eos_request = _queue_context.get("_qobuz_eos_request")
+    resolution_gate = None
+    if eos_request is not None:
+        successor = _queue_context["_tm_ticket"]
+        token = None
 
-    _invalidate_tidal_stream_resolution("qobuz-test-play")
+        def bind_successor():
+            nonlocal token, resolution_gate
+            if not _qobuz_queue_context_matches(_queue_context):
+                return
+            with _QOBUZ_PLAYBACK_BRIDGE_LOCK, _QOBUZ_REPLACEMENT_LOCK:
+                pending = _QOBUZ_REPLACEMENT_PENDING
+                if (not isinstance(pending, dict) or pending["request_id"] != eos_request
+                        or pending.get("eos_successor") is not successor
+                        or pending["target_queue_id"] != replacement_target_queue_id
+                        or pending["generation"] is not None):
+                    return
+                # The authenticated Stop and provider invalidation already ran.
+                token = _begin_qobuz_stream_resolution(track_id, format_id)
+                resolution_gate = globals().get("_QOBUZ_PLAYBACK_GENERATION_GATE")
+                _bind_qobuz_replacement_generation(eos_request, replacement_target_queue_id, token)
 
-    # Locked Q4 literal call remains present when no Q10B continuity state
-    # exists. When continuity is active, preserve that exact pending record.
-    if replacement_request is None:
-        _invalidate_qobuz_playback("qobuz-track-replacement")
-    else:
-        _invalidate_qobuz_playback(
-            "qobuz-track-replacement",
-            preserve_replacement=replacement_request is not None,
-        )
-
-    if replacing_active:
         try:
-            APP_INSTANCE.player.stop()
-        except Exception as exc:
-            logger.debug(
-                "Qobuz replacement player.stop() failed safely: %s",
-                exc,
+            _TM_COORDINATOR.run_if_current(successor, bind_successor)
+        finally:
+            if token is None:
+                _QOBUZ_RESOLUTION_SLOTS.release()
+        if token is None:
+            return {"ok": False, "source": "qobuz", "error": "superseded_generation"}
+        replacement_request = eos_request
+    else:
+        token = None
+        replacement_request = None
+
+        def bind_ordinary():
+            nonlocal token, replacement_request, resolution_gate
+            replacing_active = _qobuz_playback_is_active()
+            replacement_request = _prepare_qobuz_replacement_pending(
+                replacement_target_queue_id,
+                "qobuz-track-replacement",
             )
 
-    token = _begin_qobuz_stream_resolution(track_id, format_id)
-    if replacement_request is not None:
-        _bind_qobuz_replacement_generation(
-            replacement_request,
-            replacement_target_queue_id,
-            token,
-        )
+            _invalidate_tidal_stream_resolution("qobuz-test-play")
+
+            # Locked Q4 literal call remains present when no Q10B continuity state
+            # exists. When continuity is active, preserve that exact pending record.
+            if replacement_request is None:
+                _invalidate_qobuz_playback("qobuz-track-replacement")
+            else:
+                _invalidate_qobuz_playback(
+                    "qobuz-track-replacement",
+                    preserve_replacement=replacement_request is not None,
+                )
+
+            if replacing_active:
+                try:
+                    APP_INSTANCE.player.stop()
+                except Exception as exc:
+                    logger.debug(
+                        "Qobuz replacement player.stop() failed safely: %s",
+                        exc,
+                    )
+
+            with _QOBUZ_PLAYBACK_BRIDGE_LOCK:
+                token = _begin_qobuz_stream_resolution(track_id, format_id)
+                resolution_gate = globals().get("_QOBUZ_PLAYBACK_GENERATION_GATE")
+            if replacement_request is not None:
+                _bind_qobuz_replacement_generation(
+                    replacement_request,
+                    replacement_target_queue_id,
+                    token,
+                )
+
+        try:
+            owner = _queue_context.get("_tm_ticket")
+            if owner is None:
+                bind_ordinary()
+            elif not _TM_COORDINATOR.run_if_current(owner, bind_ordinary):
+                return {"ok": False, "source": "qobuz", "error": "superseded_generation"}
+        finally:
+            if token is None:
+                _QOBUZ_RESOLUTION_SLOTS.release()
 
     audio_overlap = {
         "configured_at": None,
@@ -10534,6 +12442,9 @@ def _qobuz_test_play_payload(payload, _queue_context=None):
     }
 
     def _prepare_qobuz_audio_overlap():
+        if not _tm_qobuz_queue_ticket_current(_queue_context):
+            logger.info("Qobuz DAC overlap skipped: generation superseded")
+            return False
         if not _qobuz_stream_resolution_matches(
             token,
             track_id,
@@ -10601,12 +12512,24 @@ def _qobuz_test_play_payload(payload, _queue_context=None):
 
         return False
 
-    GLib.idle_add(_prepare_qobuz_audio_overlap)
+    def retire_resolution(reason):
+        if resolution_gate is not None:
+            resolution_gate.matches(token, (str(track_id), format_id), consume=True)
+        if replacement_request is not None:
+            _clear_qobuz_replacement_pending(
+                reason, request_id=replacement_request, generation=token,
+            )
 
     def _resolve_qobuz_delivery():
+        if not _tm_qobuz_queue_ticket_current(_queue_context):
+            retire_resolution("qobuz-resolver-superseded")
+            _QOBUZ_RESOLUTION_SLOTS.release()
+            GLib.idle_add(_drain_qobuz_deferred_resolution)
+            return
         delivery = None
         resolution_error = None
         prefetched_segment_one = None
+        completion_scheduled = False
         try:
             try:
                 # Long sequential playback has physically exposed stale
@@ -10616,6 +12539,9 @@ def _qobuz_test_play_payload(payload, _queue_context=None):
                 # underneath one another. Persistent Qobuz authentication is
                 # independent of this requests.Session transport.
                 with _QOBUZ_DELIVERY_HTTP_LOCK:
+                    if (resolution_gate is not None
+                            and not resolution_gate.matches(token, (str(track_id), format_id))):
+                        return
                     retired_http = backend._http
                     backend._http = backend._build_http_session()
 
@@ -10744,7 +12670,7 @@ def _qobuz_test_play_payload(payload, _queue_context=None):
             except Exception as exc:
                 resolution_error = exc
 
-            GLib.idle_add(
+            completion_scheduled = bool(GLib.idle_add(
                 lambda: _complete_qobuz_test_play(
                     token,
                     track_id,
@@ -10758,21 +12684,28 @@ def _qobuz_test_play_payload(payload, _queue_context=None):
                         prefetched_segment_one
                     ),
                 )
-            )
+            ))
         finally:
+            if not completion_scheduled:
+                retire_resolution("qobuz-resolver-completion-not-scheduled")
             _QOBUZ_RESOLUTION_SLOTS.release()
             GLib.idle_add(_drain_qobuz_deferred_resolution)
 
-    resolver = threading.Thread(
-        target=_resolve_qobuz_delivery,
-        name=f"srova-qobuz-resolve-{token}",
-        daemon=True,
-    )
     try:
+        resolver = threading.Thread(
+            target=_resolve_qobuz_delivery,
+            name=f"srova-qobuz-resolve-{token}",
+            daemon=True,
+        )
+        GLib.idle_add(_prepare_qobuz_audio_overlap)
         resolver.start()
     except BaseException:
+        retire_resolution("qobuz-resolver-start-failed")
         _QOBUZ_RESOLUTION_SLOTS.release()
-        _invalidate_qobuz_playback("qobuz-resolver-start-failed")
+        try:
+            GLib.idle_add(_drain_qobuz_deferred_resolution)
+        except Exception:
+            logger.exception("Could not schedule deferred Qobuz retry after resolver-start failure")
         raise
 
     return {
@@ -10785,29 +12718,44 @@ def _qobuz_test_play_payload(payload, _queue_context=None):
 
 
 def _qobuz_test_stop_payload():
-    """Stop active Q4 playback or cancel a pending Qobuz resolution."""
-    was_active = _qobuz_playback_is_active()
-    before = _qobuz_playback_state()
+    """Stop a DIRECT Qobuz proof without touching a newer playback owner.
 
-    _invalidate_qobuz_playback("qobuz-test-stop")
+    The Q4 test-stop endpoint must never stop a NORMAL queued Qobuz track,
+    Radio, Local, TIDAL or TM playback when the proof is not current.
+    Invalidate provider generation and retire the coordinator in one guarded
+    operation so a pending Q4 resolver cannot republish after Stop.
+    """
+    ticket = _TM_COORDINATOR.current_ticket()
+    if (not isinstance(ticket, PlaybackTicket)
+            or ticket.origin != Origin.DIRECT
+            or not str(ticket.recording_id).startswith("qobuz:")):
+        return {
+            "ok": True, "source": "qobuz", "stopped": False,
+            "cancelled_resolution": False,
+        }
 
-    if was_active:
-        try:
-            APP_INSTANCE.player.stop()
-        except Exception as exc:
-            logger.debug(
-                "Qobuz Q4 player.stop() failed safely: %s",
-                exc,
-            )
-        _reset_idle_playback_context()
-        _schedule_idle_release(1)
+    outcome = {"stopped": False, "cancelled_resolution": False}
 
-    return {
-        "ok": True,
-        "source": "qobuz",
-        "stopped": bool(was_active),
-        "cancelled_resolution": bool(before.get("resolving")),
-    }
+    def _stop_proof():
+        before = _qobuz_playback_state()
+        was_active = _qobuz_playback_is_active()
+        _invalidate_qobuz_playback("qobuz-test-stop")
+        if was_active:
+            try:
+                APP_INSTANCE.player.stop()
+            except Exception as exc:
+                logger.debug("Qobuz Q4 player.stop() failed safely: %s", exc)
+            _reset_idle_playback_context()
+            _schedule_idle_release(1)
+        outcome["stopped"] = bool(was_active)
+        outcome["cancelled_resolution"] = bool(before.get("resolving"))
+
+    if not _TM_COORDINATOR.stop_if_current(ticket, _stop_proof):
+        return {
+            "ok": True, "source": "qobuz", "stopped": False,
+            "cancelled_resolution": False,
+        }
+    return {"ok": True, "source": "qobuz", **outcome}
 
 
 def _qobuz_test_status_payload():
@@ -10854,12 +12802,45 @@ def _qobuz_test_status_payload():
     return state
 
 
+def _admit_manual_queue_selection_locked(index):
+    """Publish a manual ticket and its selected row under coordinator -> queue."""
+    global QUEUE_INDEX, _QUEUE_EOS_SELECTION
+    recording = str(PLAY_QUEUE[index])
+    meta = PLAY_QUEUE_META_CACHE.get(recording, {}) or {}
+    if _queue_item_source(recording, meta) == "radio":
+        ticket = _TM_COORDINATOR.begin_other(Origin.RADIO, recording)
+    else:
+        ticket = _TM_COORDINATOR.begin_normal(recording)
+    QUEUE_INDEX = index
+    _QUEUE_EOS_SELECTION = ticket
+    return ticket
+
+
 def play_queue_index(
     index,
     _audio_ready=False,
     _resume_position=0.0,
     _tidal_resolution=None,
+    _tm_ticket=None,
+    _qobuz_eos_request=None,
 ):
+    global PLAY_QUEUE, QUEUE_INDEX, CURRENT_STREAM_INFO, PLAY_QUEUE_PENDING_AFTER_CONTEXT
+    global PLAYBACK_START_TIME
+    global _RADIO_SCROBBLE_CURRENT_KEY
+    global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+
+    # The natural successor publishes its selection with its ticket.
+    # Queue edits can move the selected row while provider work is pending.
+    with _QUEUE_LOCK:
+        committed = _tm_ticket is not None and _tm_ticket == _QUEUE_EOS_SELECTION
+        if committed:
+            index = QUEUE_INDEX
+        if not (0 <= index < len(PLAY_QUEUE)):
+            logger.info("Queue finished or invalid index")
+            return False
+        track_id = PLAY_QUEUE[index]
+        queue_meta = PLAY_QUEUE_META_CACHE.get(str(track_id), {}) or {}
+
     # A worker completion re-enters on the GLib main loop. Reject it before
     # touching playback state when a newer user action has superseded it.
     if _tidal_resolution is not None:
@@ -10868,6 +12849,7 @@ def play_queue_index(
             token,
             expected_index,
             expected_track_id,
+            committed=committed,
         ):
             logger.info(
                 "Discarding superseded TIDAL resolution before playback: "
@@ -10877,17 +12859,29 @@ def play_queue_index(
                 expected_track_id,
             )
             return False
-    global PLAY_QUEUE, QUEUE_INDEX, CURRENT_STREAM_INFO, PLAY_QUEUE_PENDING_AFTER_CONTEXT
-    global PLAYBACK_START_TIME
-    global _RADIO_SCROBBLE_CURRENT_KEY
-    global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
-    if index >= len(PLAY_QUEUE):
-        logger.info("Queue finished")
+    queue_source = _queue_item_source(track_id, queue_meta)
+    if _qobuz_eos_request is not None and queue_source != "qobuz":
         return False
 
-    track_id = PLAY_QUEUE[index]
-    queue_meta = PLAY_QUEUE_META_CACHE.get(str(track_id), {}) or {}
-    queue_source = _queue_item_source(track_id, queue_meta)
+    # The new request owns a generation BEFORE DAC waits, provider resolution,
+    # or GLib scheduling. Every deferred re-entry carries the original ticket.
+    # Existing queue indexing and playback source dispatch are unchanged.
+    if _tm_ticket is None:
+        if _tidal_resolution is not None or _audio_ready:
+            logger.info("Rejecting queue continuation without playback ticket")
+            return False
+        if queue_source == "radio":
+            _tm_ticket = _TM_COORDINATOR.begin_other(Origin.RADIO, str(track_id))
+        else:
+            _tm_ticket = _TM_COORDINATOR.begin_normal(str(track_id))
+    elif (
+        not isinstance(_tm_ticket, PlaybackTicket)
+        or _tm_ticket.recording_id != str(track_id)
+        or _tm_ticket.origin not in (Origin.NORMAL, Origin.RADIO)
+        or not _TM_COORDINATOR.is_current(_tm_ticket)
+    ):
+        logger.info("Rejecting superseded queued playback: index=%s id=%s", index, track_id)
+        return False
 
     # Preserve the existing generic DAC-open wait exactly for Local, TIDAL,
     # and Radio. Qobuz owns an equivalent request-local wait inside its Q4
@@ -10912,6 +12906,7 @@ def play_queue_index(
                         index,
                         _audio_ready=True,
                         _resume_position=_resume_position,
+                        _tm_ticket=_tm_ticket,
                     ),
                 )
                 return False
@@ -10926,8 +12921,22 @@ def play_queue_index(
     cancel_scrobble()
     PLAY_QUEUE_PENDING_AFTER_CONTEXT = False
 
-    _set_player_live_radio_mode(APP_INSTANCE.player, False)
-    QUEUE_INDEX = index
+    selected = False
+
+    def publish_selection():
+        global QUEUE_INDEX
+        nonlocal index, selected
+        with _QUEUE_LOCK:
+            if committed:
+                index = QUEUE_INDEX
+            if not (0 <= index < len(PLAY_QUEUE) and str(PLAY_QUEUE[index]) == str(track_id)):
+                return
+            QUEUE_INDEX = index
+            selected = True
+        _set_player_live_radio_mode(APP_INSTANCE.player, False)
+
+    if not _TM_COORDINATOR.run_if_current(_tm_ticket, publish_selection) or not selected:
+        return False
     PLAYBACK_START_TIME = time.time()
     if queue_source == "radio":
         station = _radio_queue_station_from_meta(track_id, queue_meta)
@@ -10937,7 +12946,7 @@ def play_queue_index(
         with _QUEUE_LOCK:
             _queue_prune_after_first_radio_locked("radio-playback")
         save_queue()
-        _request_radio_station_start(station, reason="radio queue playback")
+        _request_radio_station_start(station, reason="radio queue playback", _tm_ticket=_tm_ticket)
         return False
     if queue_source == "local":
         payload = {
@@ -10952,7 +12961,7 @@ def play_queue_index(
             _local_resume_position = 0.0
         if _local_resume_position > 0:
             payload["_resume_position"] = _local_resume_position
-        result = _local_library_play_payload(payload)
+        result = _local_library_play_payload(payload, _tm_ticket=_tm_ticket)
         if not result.get("ok"):
             logger.warning("Local queue playback failed: %s", result.get("error"))
         return False
@@ -10970,6 +12979,7 @@ def play_queue_index(
             _clear_qobuz_replacement_pending(
                 "qobuz-queue-invalid-identity",
                 target_queue_id=str(track_id),
+                request_id=_qobuz_eos_request,
                 require_unbound=True,
             )
             return False
@@ -10988,6 +12998,7 @@ def play_queue_index(
             _clear_qobuz_replacement_pending(
                 "qobuz-queue-invalid-format",
                 target_queue_id=str(track_id),
+                request_id=_qobuz_eos_request,
                 require_unbound=True,
             )
             return False
@@ -11004,7 +13015,14 @@ def play_queue_index(
             "queue_index": int(index),
             "queue_id": str(track_id),
             "meta": dict(queue_meta),
+            "_queue_committed": committed,
+            # Carry the authoritative generation through provider, deferred
+            # resolution, DAC overlap and the final shared-player commit.
+            "_tm_ticket": _tm_ticket,
+            "_tm_generation_required": True,
         }
+        if _qobuz_eos_request is not None:
+            qobuz_queue_context["_qobuz_eos_request"] = _qobuz_eos_request
         qobuz_request_serial = _next_qobuz_resolution_request_serial()
 
         # Q5 provider dispatch remains the locked Q4 primitive.
@@ -11021,6 +13039,10 @@ def play_queue_index(
             qobuz_request_serial,
         )
 
+        if result.get("error") == "superseded_generation":
+            logger.info("Discarding superseded Qobuz queue request without provider mutation")
+            return False
+
         if not result.get("ok"):
             logger.warning(
                 "Qobuz queue playback failed: queue_id=%s error=%s",
@@ -11030,6 +13052,7 @@ def play_queue_index(
             _clear_qobuz_replacement_pending(
                 "qobuz-queue-play-request-failed",
                 target_queue_id=str(track_id),
+                request_id=_qobuz_eos_request,
                 require_unbound=True,
             )
         return False
@@ -11043,19 +13066,26 @@ def play_queue_index(
         )
         return False
 
-    _invalidate_qobuz_playback("tidal-playback")
+    expected_index = int(index)
+    expected_track_id = str(track_id)
+    token = None
+
+    def admit_tidal():
+        nonlocal token
+        _invalidate_qobuz_playback("tidal-playback")
+        if _tidal_resolution is None:
+            token = _begin_tidal_stream_resolution(expected_index, expected_track_id)
+
     backend     = APP_INSTANCE.backend
     player      = APP_INSTANCE.player
     try:
+        if not _TM_COORDINATOR.run_if_current(_tm_ticket, admit_tidal):
+            return False
         if _tidal_resolution is None:
-            expected_index = int(index)
-            expected_track_id = str(track_id)
-            token = _begin_tidal_stream_resolution(
-                expected_index,
-                expected_track_id,
-            )
 
             def _resolve_tidal_stream():
+                if not _TM_COORDINATOR.is_current(_tm_ticket):
+                    return
                 resolved_track = None
                 resolved_uri = None
                 resolution_error = None
@@ -11071,6 +13101,7 @@ def play_queue_index(
                         expected_index,
                         _audio_ready=True,
                         _resume_position=_resume_position,
+                        _tm_ticket=_tm_ticket,
                         _tidal_resolution=(
                             token,
                             expected_index,
@@ -11105,6 +13136,7 @@ def play_queue_index(
             expected_index,
             expected_track_id,
             consume=True,
+            committed=committed,
         ):
             logger.info(
                 "Discarding superseded TIDAL resolution at playback handoff: "
@@ -11117,176 +13149,407 @@ def play_queue_index(
 
         if resolution_error is not None:
             raise resolution_error
-        CURRENT_STREAM_INFO["sample_rate"] = None
-        CURRENT_STREAM_INFO["bit_depth"]   = None
-        CURRENT_STREAM_INFO["codec"]       = "FLAC"
-        try:
-            # Prefer the actual stream metadata set by get_stream_url()
-            bd = int(getattr(backend, "_last_stream_bit_depth",  0) or 0) or None
-            sr = int(getattr(backend, "_last_stream_sample_rate", 0) or 0) or None
-            if bd or sr:
-                CURRENT_STREAM_INFO["bit_depth"]   = bd
-                CURRENT_STREAM_INFO["sample_rate"] = sr
-            else:
-                # Fallback: parse from audio_quality enum string
-                quality = getattr(track, "audio_quality", None)
-                if quality:
-                    bd, sr = parse_quality_from_log(str(quality))
+        def _tm_apply_tidal_handover():
+            global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID, PLAYBACK_START_TIME
+            if committed:
+                with _QUEUE_LOCK:
+                    if (not 0 <= QUEUE_INDEX < len(PLAY_QUEUE)
+                            or str(PLAY_QUEUE[QUEUE_INDEX]) != str(track_id)):
+                        return False
+            CURRENT_STREAM_INFO["sample_rate"] = None
+            CURRENT_STREAM_INFO["bit_depth"]   = None
+            CURRENT_STREAM_INFO["codec"]       = "FLAC"
+            try:
+                # Prefer the actual stream metadata set by get_stream_url()
+                bd = int(getattr(backend, "_last_stream_bit_depth",  0) or 0) or None
+                sr = int(getattr(backend, "_last_stream_sample_rate", 0) or 0) or None
+                if bd or sr:
                     CURRENT_STREAM_INFO["bit_depth"]   = bd
                     CURRENT_STREAM_INFO["sample_rate"] = sr
-        except Exception:
-            pass
-        # Update CURRENT_CONTEXT for multi-device session sync
-        # NOTE: No network calls here -- only use data already on the track object
-        # to avoid blocking the GLib main loop and breaking auto-advance.
-        try:
-            CURRENT_CONTEXT["track_id"] = str(track_id)
-            CURRENT_CONTEXT["title"]    = str(getattr(track, "name", "") or "")
-            CURRENT_CONTEXT["duration"] = int(getattr(track, "duration", 0) or 0)
-            artist_obj = getattr(track, "artist", None)
-            CURRENT_CONTEXT["artist"]   = str(getattr(artist_obj, "name", "") or "") if artist_obj else ""
-            CURRENT_CONTEXT["artist_id"] = str(getattr(artist_obj, "id", "") or "") if artist_obj else ""
-            # Cover and album info from album object -- no network call
-            cover_url = ""
-            album_obj = getattr(track, "album", None)
-            CURRENT_CONTEXT["album"]    = str(getattr(album_obj, "name", "") or "") if album_obj else ""
-            CURRENT_CONTEXT["album_id"] = str(getattr(album_obj, "id",   "") or "") if album_obj else ""
-            for attr in ("cover", "image", "squareImage", "imageId"):
-                cid = getattr(album_obj, attr, None) if album_obj else None
-                if cid and str(cid).strip():
-                    token     = str(cid).replace("-", "/")
-                    cover_url = ("https://resources.tidal.com/images/"
-                                 + token + "/320x320.jpg")
-                    break
-            if cover_url:
-                CURRENT_CONTEXT["cover"] = cover_url
-        except Exception as ce:
-            logger.debug("CURRENT_CONTEXT update failed: %s", ce)
+                else:
+                    # Fallback: parse from audio_quality enum string
+                    quality = getattr(track, "audio_quality", None)
+                    if quality:
+                        bd, sr = parse_quality_from_log(str(quality))
+                        CURRENT_STREAM_INFO["bit_depth"]   = bd
+                        CURRENT_STREAM_INFO["sample_rate"] = sr
+            except Exception:
+                pass
+            # Update CURRENT_CONTEXT for multi-device session sync
+            # NOTE: No network calls here -- only use data already on the track object
+            # to avoid blocking the GLib main loop and breaking auto-advance.
+            try:
+                CURRENT_CONTEXT["track_id"] = str(track_id)
+                CURRENT_CONTEXT["title"]    = str(getattr(track, "name", "") or "")
+                CURRENT_CONTEXT["duration"] = int(getattr(track, "duration", 0) or 0)
+                artist_obj = getattr(track, "artist", None)
+                CURRENT_CONTEXT["artist"]   = str(getattr(artist_obj, "name", "") or "") if artist_obj else ""
+                CURRENT_CONTEXT["artist_id"] = str(getattr(artist_obj, "id", "") or "") if artist_obj else ""
+                # Cover and album info from album object -- no network call
+                cover_url = ""
+                album_obj = getattr(track, "album", None)
+                CURRENT_CONTEXT["album"]    = str(getattr(album_obj, "name", "") or "") if album_obj else ""
+                CURRENT_CONTEXT["album_id"] = str(getattr(album_obj, "id",   "") or "") if album_obj else ""
+                for attr in ("cover", "image", "squareImage", "imageId"):
+                    cid = getattr(album_obj, attr, None) if album_obj else None
+                    if cid and str(cid).strip():
+                        token     = str(cid).replace("-", "/")
+                        cover_url = ("https://resources.tidal.com/images/"
+                                     + token + "/320x320.jpg")
+                        break
+                if cover_url:
+                    CURRENT_CONTEXT["cover"] = cover_url
+            except Exception as ce:
+                logger.debug("CURRENT_CONTEXT update failed: %s", ce)
 
-        PAUSED_PLAYBACK_POSITION = 0.0
-        PAUSED_PLAYBACK_TRACK_ID = None
-        PLAYBACK_START_TIME = time.time()
-        _cancel_idle_release()   # cancel any pending DAC release
-        logger.info("Queue playback: %s", uri)
-        player.load(uri)
-        player.play()
-        try:
-            _queue_resume_position = max(0.0, float(_resume_position or 0))
-        except Exception:
-            _queue_resume_position = 0.0
-        if _queue_resume_position > 0:
-            _set_playback_clock_position(_queue_resume_position)
-            GLib.timeout_add(120, lambda pos=_queue_resume_position: _seek_resume_position(pos))
-            logger.info(
-                "Tidal clean reload resume seek scheduled: %.3fs track_id=%s",
-                _queue_resume_position,
-                track_id,
-            )
-        _arm_active_queue_auto_advance()
-        # Schedule scrobble -- non-blocking, daemon thread, safe to call here
-        try:
-            start_current_scrobble(
-                build_current_scrobble_track("tidal"),
-                PLAYBACK_START_TIME
-            )
-        except Exception as se:
-            logger.debug("schedule_scrobble failed: %s", se)
+            PAUSED_PLAYBACK_POSITION = 0.0
+            PAUSED_PLAYBACK_TRACK_ID = None
+            PLAYBACK_START_TIME = time.time()
+            _cancel_idle_release()   # cancel any pending DAC release
+            logger.info("Queue playback: %s", uri)
+            if player.load(uri) is False:
+                return False
+            if player.play() is False:
+                return False
+            if "_TM_EOS_GATE" in globals():
+                _TM_EOS_GATE.bind(player, _tm_ticket)
+            if "_tm_full_listen_arm" in globals():
+                _tm_full_listen_arm(
+                    _tm_ticket, player, source="tidal",
+                    metadata={"source": "tidal", **dict(CURRENT_CONTEXT)},
+                    end=float(CURRENT_CONTEXT.get("duration") or 0) or None,
+                )
+            try:
+                _queue_resume_position = max(0.0, float(_resume_position or 0))
+            except Exception:
+                _queue_resume_position = 0.0
+            if _queue_resume_position > 0:
+                _set_playback_clock_position(_queue_resume_position)
+                GLib.timeout_add(
+                    120,
+                    lambda pos=_queue_resume_position, ticket=_tm_ticket: (
+                        _seek_resume_position(pos)
+                        if _TM_COORDINATOR.is_current(ticket) else False
+                    ),
+                )
+                logger.info(
+                    "Tidal clean reload resume seek scheduled: %.3fs track_id=%s",
+                    _queue_resume_position,
+                    track_id,
+                )
+            _arm_active_queue_auto_advance()
+            # Schedule scrobble -- non-blocking, daemon thread, safe to call here
+            try:
+                start_current_scrobble(
+                    build_current_scrobble_track("tidal"),
+                    PLAYBACK_START_TIME
+                )
+            except Exception as se:
+                logger.debug("schedule_scrobble failed: %s", se)
+            return True
+
+        if not _TM_COORDINATOR.commit_if_current(_tm_ticket, _tm_apply_tidal_handover):
+            logger.info("Discarding superseded TIDAL player handover: track_id=%s", track_id)
+            return False
+
+        _remember_infinite_play_streaming_start("tidal", _tm_ticket)
     except Exception as e:
         logger.warning("Queue playback failed: %s", e)
 
 
-def play_next_track():
+def _tm_natural_queue_destination_locked(ticket):
+    """Resolve shared-queue EOS against the completed recording and current repeat."""
+    index = QUEUE_INDEX
+    if (RADIO_MODE or not 0 <= index < len(PLAY_QUEUE)
+            or str(PLAY_QUEUE[index]) != ticket.recording_id):
+        return None
+    target = index if REPEAT_MODE == "one" else index + 1
+    if target == len(PLAY_QUEUE):
+        if REPEAT_MODE != "all":
+            return ("end",)
+        target = 0
+    recording = str(PLAY_QUEUE[target])
+    source = _queue_item_source(recording, PLAY_QUEUE_META_CACHE.get(recording, {}) or {})
+    return ("queue", target, recording, source)
+
+
+def _tm_infinite_play_seed_current_locked(ticket, seed_id, provider):
+    if (ticket.origin != Origin.NORMAL or seed_id != ticket.recording_id
+            or _tm_natural_queue_destination_locked(ticket) != ("end",)
+            or not _tidal_infinite_play_enabled()):
+        return False
+    meta = PLAY_QUEUE_META_CACHE.get(seed_id, {}) or {}
+    return (_queue_item_source(seed_id, meta) == provider
+            and (provider != "qobuz" or _valid_qobuz_infinite_play_seed(seed_id, meta)))
+
+
+def _tm_schedule_natural_queue_effect(ticket, eos, reason=None, *, successor_only=False):
+    def dispatch():
+        provider = (_effective_infinite_play_provider()
+                    if not successor_only and _tidal_infinite_play_enabled() else None)
+        new_ticket = None
+        index = None
+        retired = refill = False
+
+        def issue_stop():
+            try:
+                APP_INSTANCE.player.stop(_from_eos=True)
+            except Exception as exc:
+                logger.debug("End-of-queue player.stop() failed: %s", exc)
+
+        def admit():
+            global QUEUE_INDEX, _QUEUE_EOS_SELECTION
+            nonlocal new_ticket, index, retired, refill
+            with _QUEUE_LOCK:
+                destination = _tm_natural_queue_destination_locked(ticket)
+                if destination is None:
+                    return
+                if destination[0] == "queue":
+                    _, index, recording, source = destination
+                    origin = Origin.RADIO if source == "radio" else Origin.NORMAL
+                    new_ticket = _TM_COORDINATOR.transition_if_current(
+                        ticket, origin, recording, eos_guard=eos, eos_context=destination,
+                    )
+                    if new_ticket is not None:
+                        QUEUE_INDEX = index
+                        _QUEUE_EOS_SELECTION = new_ticket
+                elif not successor_only:
+                    refill = (provider in ("tidal", "qobuz")
+                              and _tm_infinite_play_seed_current_locked(
+                                  ticket, ticket.recording_id, provider))
+                    if not refill:
+                        retired = _TM_COORDINATOR.stop_if_current(
+                            ticket, issue_stop, eos_guard=eos, eos_context=destination,
+                        )
+            if retired:
+                _finalize_end_of_queue_playback(
+                    reason or "End of queue",
+                    _tm_idle_generation=_TM_COORDINATOR.snapshot()["playback_generation"],
+                    _stop_issued=True,
+                )
+
+        _TM_COORDINATOR.run_if_current(ticket, admit)
+        if new_ticket is not None:
+            request = getattr(eos, "replacement_request", None)
+            if request is None:
+                play_queue_index(index, _tm_ticket=new_ticket)
+            else:
+                try:
+                    play_queue_index(index, _tm_ticket=new_ticket, _qobuz_eos_request=request)
+                finally:
+                    _finish_qobuz_eos_dispatch(request)
+        elif refill:
+            try:
+                threading.Thread(target=_autofill_queue, args=(ticket,), daemon=True,
+                                 kwargs={"_eos": eos}).start()
+            except BaseException:
+                cancel = getattr(eos, "cancel_handoff", None)
+                if cancel is not None:
+                    cancel()
+                raise
+        elif not retired:
+            cancel = getattr(eos, "cancel_handoff", None)
+            if cancel is not None:
+                cancel()
+        return False
+
+    cancel = getattr(eos, "cancel_handoff", None)
+
+    def guarded_dispatch():
+        try:
+            return dispatch()
+        except BaseException:
+            if cancel is not None:
+                cancel()
+            raise
+
+    try:
+        scheduled = GLib.idle_add(guarded_dispatch)
+    except BaseException:
+        if cancel is not None:
+            cancel()
+        raise
+    if not scheduled and cancel is not None:
+        cancel()
+    return bool(scheduled)
+
+
+def _tm_schedule_normal_queue_transition(index, previous_ticket, expected_target_id=None, _eos=None):
+    """Bound a queued normal Next/Previous to its actual predecessor.
+
+    The queue target is captured by identity before idle scheduling, then
+    atomically revalidated under coordinator -> _QUEUE_LOCK ordering when
+    the callback executes. A stale callback never begins a new generation.
+    """
+    if (not isinstance(previous_ticket, PlaybackTicket)
+            or previous_ticket.origin not in (Origin.NORMAL, Origin.DIRECT, Origin.RADIO)
+            or not _TM_COORDINATOR.is_current(previous_ticket)):
+        cancel = getattr(_eos, "cancel_handoff", None)
+        if cancel is not None:
+            cancel()
+        return False
+    if _eos is not None:
+        return _tm_schedule_natural_queue_effect(previous_ticket, _eos)
+    with _QUEUE_LOCK:
+        if not (0 <= index < len(PLAY_QUEUE)):
+            return False
+        target_id = str(PLAY_QUEUE[index])
+        if expected_target_id is not None and target_id != expected_target_id:
+            return False
+        target_meta = dict(PLAY_QUEUE_META_CACHE.get(target_id, {}) or {})
+        source = _queue_item_source(target_id, target_meta)
+    target_origin = Origin.RADIO if source == "radio" else Origin.NORMAL
+
+    def dispatch():
+        new_ticket = None
+
+        def transition():
+            nonlocal new_ticket
+            new_ticket = _TM_COORDINATOR.transition_if_current(
+                previous_ticket, target_origin, target_id,
+            )
+
+        def admit():
+            with _QUEUE_LOCK:
+                if not (0 <= index < len(PLAY_QUEUE) and str(PLAY_QUEUE[index]) == target_id):
+                    return
+                transition()
+
+        _TM_COORDINATOR.run_if_current(previous_ticket, admit)
+        if new_ticket is not None:
+            play_queue_index(index, _tm_ticket=new_ticket)
+        return False
+
+    GLib.idle_add(dispatch)
+    return True
+
+
+def _tm_schedule_normal_queue_end(previous_ticket, reason, _eos=None):
+    """Stop only the predecessor that actually reached the queue end."""
+    if (not isinstance(previous_ticket, PlaybackTicket)
+            or not _TM_COORDINATOR.is_current(previous_ticket)):
+        cancel = getattr(_eos, "cancel_handoff", None)
+        if cancel is not None:
+            cancel()
+        return False
+
+    if _eos is not None:
+        return _tm_schedule_natural_queue_effect(previous_ticket, _eos, reason)
+
+    def finish():
+        _TM_COORDINATOR.stop_if_current(
+            previous_ticket, lambda: _finalize_end_of_queue_playback(reason),
+        )
+        return False
+
+    GLib.idle_add(finish)
+    return True
+
+
+def play_next_track(_tm_ticket=None, _eos=None):
     global QUEUE_INDEX, REPEAT_MODE, PLAY_QUEUE_PENDING_AFTER_CONTEXT
-    if RADIO_MODE:
-        logger.info("Radio mode active, not advancing Tidal queue")
+    if _tm_ticket is None:
+        _tm_ticket = _TM_COORDINATOR.current_ticket()
+    if (not isinstance(_tm_ticket, PlaybackTicket)
+            or not _TM_COORDINATOR.is_current(_tm_ticket)
+            or _tm_ticket.origin not in (Origin.NORMAL, Origin.DIRECT)
+            or RADIO_MODE):
+        cancel = getattr(_eos, "cancel_handoff", None)
+        if cancel is not None:
+            cancel()
+        logger.info("Ignoring queue advance without a current Normal or Direct owner")
         return
+    eos_args = {"_eos": _eos} if _eos is not None else {}
     if _is_local_album_playback_context():
-        if not _local_playback_has_queue_position():
+        if _eos is None:
+            has_queue_position = _local_playback_has_queue_position()
+        else:
+            def publish_position():
+                global QUEUE_INDEX
+                if position is not None:
+                    QUEUE_INDEX = position
+
+            with _QUEUE_LOCK:
+                position = _local_playback_queue_position()
+                if not _eos("local_queue_position", publish_position, prepared=True):
+                    return
+            has_queue_position = position is not None
+        if not has_queue_position:
             if REPEAT_MODE == "one":
                 try:
                     current_index = int(LOCAL_PLAYBACK_CONTEXT.get("current_index", 0) or 0)
                 except Exception:
                     current_index = 0
-                GLib.idle_add(lambda: _play_local_context_index(current_index))
+                GLib.idle_add(lambda ticket=_tm_ticket: _play_local_context_index(
+                    current_index, _tm_ticket=ticket, **eos_args))
                 return
-            play_next_local_track()
+            play_next_local_track(_tm_ticket=_tm_ticket, **eos_args)
             return
         if REPEAT_MODE == "one":
             try:
                 current_index = int(QUEUE_INDEX)
             except Exception:
                 current_index = 0
-            GLib.idle_add(lambda: play_queue_index(current_index))
+            _tm_schedule_normal_queue_transition(current_index, _tm_ticket, **eos_args)
             return
     if REPEAT_MODE == "one":
         logger.info("Repeat one: replaying track %s", QUEUE_INDEX)
-        GLib.idle_add(lambda: play_queue_index(QUEUE_INDEX))
+        _tm_schedule_normal_queue_transition(QUEUE_INDEX, _tm_ticket, **eos_args)
         return
     next_index = QUEUE_INDEX + 1
     current_id = str(PLAY_QUEUE[QUEUE_INDEX]) if PLAY_QUEUE and 0 <= QUEUE_INDEX < len(PLAY_QUEUE) else ""
     logger.info(
         "play_next_track: current_index=%s queue_length=%s repeat=%s current_id=%s next_index=%s",
-        QUEUE_INDEX,
-        len(PLAY_QUEUE),
-        REPEAT_MODE,
-        current_id,
-        next_index,
+        QUEUE_INDEX, len(PLAY_QUEUE), REPEAT_MODE, current_id, next_index,
     )
     if REPEAT_MODE == "all" and next_index >= len(PLAY_QUEUE):
         logger.info("Repeat all: wrapping queue to start")
         next_index = 0
     if next_index < len(PLAY_QUEUE):
         logger.info("Playing next track")
-        GLib.idle_add(lambda: play_queue_index(next_index))
+        _tm_schedule_normal_queue_transition(next_index, _tm_ticket, **eos_args)
     else:
         current_meta = PLAY_QUEUE_META_CACHE.get(current_id, {}) or {}
         current_source = _queue_item_source(current_id, current_meta)
-
         if current_source not in ("tidal", "qobuz"):
-            GLib.idle_add(
-                _finalize_end_of_queue_playback,
-                "End of %s queue" % current_source,
-            )
+            _tm_schedule_normal_queue_end(_tm_ticket, "End of %s queue" % current_source, **eos_args)
             return
-
         if not _tidal_infinite_play_enabled():
-            GLib.idle_add(
-                _finalize_end_of_queue_playback,
-                "End of queue -- Infinite Play disabled",
-            )
+            _tm_schedule_normal_queue_end(_tm_ticket, "End of queue -- Infinite Play disabled", **eos_args)
             return
-
         effective_provider = _effective_infinite_play_provider()
-
         if current_source != effective_provider:
-            GLib.idle_add(
-                _finalize_end_of_queue_playback,
+            _tm_schedule_normal_queue_end(
+                _tm_ticket,
                 "End of %s queue -- Infinite Play provider=%s"
                 % (current_source, effective_provider or "unavailable"),
+                **eos_args,
             )
             return
-
         if (
             current_source == "qobuz"
-            and not _valid_qobuz_infinite_play_seed(
-                current_id,
-                current_meta,
-            )
+            and not _valid_qobuz_infinite_play_seed(current_id, current_meta)
         ):
-            GLib.idle_add(
-                _finalize_end_of_queue_playback,
-                "End of Qobuz queue -- invalid Infinite Play seed",
+            _tm_schedule_normal_queue_end(
+                _tm_ticket, "End of Qobuz queue -- invalid Infinite Play seed", **eos_args
             )
             return
-
-        logger.info(
-            "End of queue -- triggering Infinite Play autofill provider=%s",
-            effective_provider,
-        )
-        threading.Thread(
-            target=_autofill_queue,
-            daemon=True,
-        ).start()
+        # Infinite Play generation fencing is a separate follow-up. Its
+        # producer is not permitted to run unbound after this integration.
+        logger.info("End of queue -- triggering Infinite Play autofill provider=%s",
+                    effective_provider)
+        try:
+            threading.Thread(
+                target=_autofill_queue,
+                args=(_tm_ticket,),
+                daemon=True,
+                **({"kwargs": eos_args} if eos_args else {}),
+            ).start()
+        except BaseException:
+            cancel = getattr(_eos, "cancel_handoff", None)
+            if cancel is not None:
+                cancel()
+            raise
 
 
 def _radio_station_key(station):
@@ -11348,9 +13611,14 @@ def _set_player_live_radio_mode(player=None, enabled=False):
         logger.debug("set_live_radio_mode(%s) failed: %s", bool(enabled), e)
 
 
-def _request_radio_station_start(station, reason="radio playback"):
-    global RADIO_MODE, CURRENT_RADIO, _RADIO_STARTING, _RADIO_START_TOKEN, _RADIO_LAST_START_AT
+def _request_radio_station_start(station, reason="radio playback", _tm_ticket=None,
+                                 *, _publish_selection=None):
+    """Admit Radio generation before any deferred GLib audio start.
 
+    Existing station duplicate/throttle behaviour is preserved. The
+    coordinator lock is taken before the radio lock on the mutation path.
+    """
+    global RADIO_MODE, CURRENT_RADIO, _RADIO_STARTING, _RADIO_START_TOKEN, _RADIO_LAST_START_AT
     try:
         _require_audio_output_for_playback(reason)
     except AudioOutputUnavailable as e:
@@ -11358,35 +13626,61 @@ def _request_radio_station_start(station, reason="radio playback"):
         payload["station"] = station or {}
         return payload
 
-    _invalidate_tidal_stream_resolution("radio-start")
-    _invalidate_qobuz_playback("radio-start")
-    _disarm_queue_auto_advance("radio-start")
     station = dict(station or {})
     station_key = _radio_station_key(station)
+    if not station_key:
+        return {"ok": False, "error": "radio_identity_required"}
     now = time.monotonic()
+    current_owner = _TM_COORDINATOR.current_ticket()
     with _RADIO_START_LOCK:
-        same_station = bool(station_key and RADIO_MODE and station_key == _current_radio_key())
+        same_station = bool(current_owner is not None and current_owner.origin == Origin.RADIO
+                            and station_key and RADIO_MODE and station_key == _current_radio_key())
         if same_station and (_RADIO_STARTING or _radio_player_is_playing()):
             logger.info("Radio start ignored: station already %s (%s)",
                         "starting" if _RADIO_STARTING else "playing",
                         station.get("name") or station_key)
-            return {"ok": True, "station": CURRENT_RADIO or station, "state": "starting" if _RADIO_STARTING else "playing", "duplicate": True}
+            return {"ok": True, "station": CURRENT_RADIO or station,
+                    "state": "starting" if _RADIO_STARTING else "playing", "duplicate": True}
         if same_station and now - float(_RADIO_LAST_START_AT or 0.0) < _RADIO_MIN_RESTART_INTERVAL:
             logger.info("Radio start throttled: station=%s age=%.2fs",
-                        station.get("name") or station_key, now - float(_RADIO_LAST_START_AT or 0.0))
-            return {"ok": True, "station": CURRENT_RADIO or station, "state": "throttled", "duplicate": True}
+                        station.get("name") or station_key,
+                        now - float(_RADIO_LAST_START_AT or 0.0))
+            return {"ok": True, "station": CURRENT_RADIO or station,
+                    "state": "throttled", "duplicate": True}
 
-        radio_to_radio_switch = bool(RADIO_MODE and not same_station)
-        start_station = dict(station)
-        start_station["_radio_to_radio_switch"] = radio_to_radio_switch
-        _RADIO_START_TOKEN += 1
-        token = _RADIO_START_TOKEN
-        _RADIO_STARTING = True
-        _RADIO_LAST_START_AT = now
-        RADIO_MODE = True
-        CURRENT_RADIO = station
+    if _tm_ticket is None:
+        _tm_ticket = _TM_COORDINATOR.begin_other(Origin.RADIO, station_key)
+    elif (not isinstance(_tm_ticket, PlaybackTicket)
+          or _tm_ticket.origin != Origin.RADIO
+          or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        return {"ok": False, "error": "superseded_generation"}
 
-    GLib.idle_add(lambda: (play_radio_station(start_station, token=token, reason=reason), False)[1])
+    scheduled = {}
+    def _tm_claim_radio_start():
+        global RADIO_MODE, CURRENT_RADIO, _RADIO_STARTING, _RADIO_START_TOKEN, _RADIO_LAST_START_AT
+        # Coordinator -> provider -> radio is the established lock order.
+        _invalidate_tidal_stream_resolution("radio-start")
+        _invalidate_qobuz_playback("radio-start")
+        _disarm_queue_auto_advance("radio-start")
+        with _RADIO_START_LOCK:
+            radio_switch = bool(RADIO_MODE and station_key != _current_radio_key())
+            _RADIO_START_TOKEN += 1
+            scheduled["token"] = _RADIO_START_TOKEN
+            _RADIO_STARTING = True
+            _RADIO_LAST_START_AT = now
+            RADIO_MODE = True
+            CURRENT_RADIO = station
+            scheduled["station"] = dict(station, _radio_to_radio_switch=radio_switch)
+        if _publish_selection is not None:
+            _publish_selection()
+
+    if not _TM_COORDINATOR.run_if_current(_tm_ticket, _tm_claim_radio_start):
+        return {"ok": False, "error": "superseded_generation"}
+    token = scheduled["token"]
+    start_station = scheduled["station"]
+    GLib.idle_add(lambda: (play_radio_station(
+        start_station, token=token, reason=reason, _tm_ticket=_tm_ticket
+    ), False)[1])
     return {"ok": True, "station": station, "state": "starting", "duplicate": False}
 
 
@@ -11404,7 +13698,7 @@ def _cancel_pending_radio_start():
         _RADIO_STARTING = False
 
 
-def play_radio_station(station, token=None, reason="radio playback"):
+def play_radio_station(station, token=None, reason="radio playback", _tm_ticket=None):
     global RADIO_MODE, CURRENT_RADIO, PLAYBACK_START_TIME, CURRENT_RADIO_METADATA
     global _RADIO_SCROBBLE_CURRENT_KEY, _RADIO_STARTING, _RADIO_START_TOKEN
     global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID, PAUSED_PIPELINE_RELEASED
@@ -11413,6 +13707,12 @@ def play_radio_station(station, token=None, reason="radio playback"):
     station = dict(station or {})
     radio_to_radio_switch = bool(station.pop("_radio_to_radio_switch", False))
     station_key = _radio_station_key(station)
+    if _tm_ticket is None:
+        # Backward-compatible direct entry: never start unowned audio.
+        _tm_ticket = _TM_COORDINATOR.begin_other(Origin.RADIO, station_key)
+    if (_tm_ticket.origin != Origin.RADIO
+            or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        return False
     with _RADIO_START_LOCK:
         if token is None:
             _RADIO_START_TOKEN += 1
@@ -11427,73 +13727,84 @@ def play_radio_station(station, token=None, reason="radio playback"):
         _finish_radio_start(token)
         return False
 
-    _clear_local_playback_context()
-    cancel_scrobble()
-    _RADIO_SCROBBLE_CURRENT_KEY = None
-    switching_radio = bool(radio_to_radio_switch or _radio_player_is_playing(player))
-    _set_player_live_radio_mode(player, True)
-    if switching_radio:
-        logger.info("Radio switch stop/load begin: %s", station.get("name") or station_key)
-        _set_radio_switching_guard()
+    switching_radio = False
+    stream_url = ""
+    is_radio_paradise_metadata_stream = False
+    def _tm_prepare_radio_context():
+        nonlocal switching_radio, stream_url, is_radio_paradise_metadata_stream
+        global RADIO_MODE, CURRENT_RADIO, PLAYBACK_START_TIME, CURRENT_RADIO_METADATA
+        global _RADIO_SCROBBLE_CURRENT_KEY, PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID, PAUSED_PIPELINE_RELEASED
+        _clear_local_playback_context()
+        cancel_scrobble()
+        _RADIO_SCROBBLE_CURRENT_KEY = None
+        switching_radio = bool(radio_to_radio_switch or _radio_player_is_playing(player))
+        _set_player_live_radio_mode(player, True)
+        if switching_radio:
+            logger.info("Radio switch stop/load begin: %s", station.get("name") or station_key)
+            _set_radio_switching_guard()
+            _METADATA_REGISTRY.detach()
+            try:
+                player.stop()
+            except Exception as e:
+                logger.debug("Radio switch stop before load failed: %s", e)
+            CURRENT_RADIO_METADATA = {}
+            _set_current_radio_artwork({})
+            PAUSED_PLAYBACK_POSITION = 0.0
+            PAUSED_PLAYBACK_TRACK_ID = None
+            PAUSED_PIPELINE_RELEASED = False
+            PLAYBACK_START_TIME = None
+
+        RADIO_MODE    = True
+        CURRENT_RADIO = dict(station)
+
+        CURRENT_STREAM_INFO["sample_rate"] = None
+        CURRENT_STREAM_INFO["bit_depth"]   = None
+        CURRENT_STREAM_INFO["codec"]       = None
+        for _key in (
+            "output_sample_rate",
+            "output_bit_depth",
+            "radio_observed_sample_rate",
+            "radio_observed_bit_depth",
+            "radio_observed_output_sample_rate",
+            "radio_observed_output_bit_depth",
+            "radio_observed_rate_confidence",
+        ):
+            CURRENT_STREAM_INFO.pop(_key, None)
+
+        CURRENT_CONTEXT["track_id"]      = None
+        CURRENT_CONTEXT["title"]         = str(station.get("name", "") or "")
+        CURRENT_CONTEXT["artist"]        = "Radio"
+        CURRENT_CONTEXT["artist_id"]     = ""
+        CURRENT_CONTEXT["cover"]         = str(station.get("icon", "") or "")
+        CURRENT_CONTEXT["duration"]      = 0
+        CURRENT_CONTEXT["album"]         = ""
+        CURRENT_CONTEXT["album_id"]      = ""
+        CURRENT_CONTEXT["context_title"] = str(station.get("name", "") or "")
+        CURRENT_CONTEXT["context_type"]  = "radio"
+        CURRENT_CONTEXT["context_id"]    = str(station.get("id", "") or "")
+
+        PLAYBACK_START_TIME = time.time()
+        _cancel_idle_release()
+
+        logger.info("Radio playback start: %s -> %s reason=%s",
+                    station.get("name", "?"), station.get("url", "?"), reason)
+
+        stream_url = str(station.get("url", "") or "")
+        is_radio_paradise_metadata_stream = _is_radio_paradise_metadata_stream(stream_url)
+        if is_radio_paradise_metadata_stream:
+            logger.info(
+                "Radio Paradise metadata diagnostic: station_played url=%s metadata_registry=%s",
+                stream_url,
+                "EasyRadioWebsiteResolver,IcecastJsonResolver,RadioParadiseIcyMetadataResolver,OggVorbisResolver",
+            )
+
         _METADATA_REGISTRY.detach()
-        try:
-            player.stop()
-        except Exception as e:
-            logger.debug("Radio switch stop before load failed: %s", e)
         CURRENT_RADIO_METADATA = {}
         _set_current_radio_artwork({})
-        PAUSED_PLAYBACK_POSITION = 0.0
-        PAUSED_PLAYBACK_TRACK_ID = None
-        PAUSED_PIPELINE_RELEASED = False
-        PLAYBACK_START_TIME = None
 
-    RADIO_MODE    = True
-    CURRENT_RADIO = dict(station)
-
-    CURRENT_STREAM_INFO["sample_rate"] = None
-    CURRENT_STREAM_INFO["bit_depth"]   = None
-    CURRENT_STREAM_INFO["codec"]       = None
-    for _key in (
-        "output_sample_rate",
-        "output_bit_depth",
-        "radio_observed_sample_rate",
-        "radio_observed_bit_depth",
-        "radio_observed_output_sample_rate",
-        "radio_observed_output_bit_depth",
-        "radio_observed_rate_confidence",
-    ):
-        CURRENT_STREAM_INFO.pop(_key, None)
-
-    CURRENT_CONTEXT["track_id"]      = None
-    CURRENT_CONTEXT["title"]         = str(station.get("name", "") or "")
-    CURRENT_CONTEXT["artist"]        = "Radio"
-    CURRENT_CONTEXT["artist_id"]     = ""
-    CURRENT_CONTEXT["cover"]         = str(station.get("icon", "") or "")
-    CURRENT_CONTEXT["duration"]      = 0
-    CURRENT_CONTEXT["album"]         = ""
-    CURRENT_CONTEXT["album_id"]      = ""
-    CURRENT_CONTEXT["context_title"] = str(station.get("name", "") or "")
-    CURRENT_CONTEXT["context_type"]  = "radio"
-    CURRENT_CONTEXT["context_id"]    = str(station.get("id", "") or "")
-
-    PLAYBACK_START_TIME = time.time()
-    _cancel_idle_release()
-
-    logger.info("Radio playback start: %s -> %s reason=%s",
-                station.get("name", "?"), station.get("url", "?"), reason)
-
-    stream_url = str(station.get("url", "") or "")
-    is_radio_paradise_metadata_stream = _is_radio_paradise_metadata_stream(stream_url)
-    if is_radio_paradise_metadata_stream:
-        logger.info(
-            "Radio Paradise metadata diagnostic: station_played url=%s metadata_registry=%s",
-            stream_url,
-            "EasyRadioWebsiteResolver,IcecastJsonResolver,RadioParadiseIcyMetadataResolver,OggVorbisResolver",
-        )
-
-    _METADATA_REGISTRY.detach()
-    CURRENT_RADIO_METADATA = {}
-    _set_current_radio_artwork({})
+    if not _TM_COORDINATOR.run_if_current(_tm_ticket, _tm_prepare_radio_context):
+        _finish_radio_start(token)
+        return False
 
     def _probe_radio_technical_info(_url):
         try:
@@ -11501,24 +13812,25 @@ def play_radio_station(station, token=None, reason="radio playback"):
             if not observed:
                 logger.debug("Radio technical probe found no FLAC STREAMINFO for %s", _url)
                 return
-            current = CURRENT_RADIO if RADIO_MODE else None
-            current_url = str((current or {}).get("url", "") or "")
-            if current_url != _url:
-                logger.debug("Discarding stale radio technical probe result for %s", _url)
-                return
-            codec = str(observed.get("codec", "") or "").strip()
-            sample_rate = int(observed.get("sample_rate", 0) or 0)
-            bit_depth = int(observed.get("bit_depth", 0) or 0)
-            if codec:
-                CURRENT_STREAM_INFO["codec"] = codec
-            if sample_rate:
-                CURRENT_STREAM_INFO["sample_rate"] = sample_rate
-            if bit_depth:
-                CURRENT_STREAM_INFO["bit_depth"] = bit_depth
-            for _key in ("radio_observed_rate_confidence",):
-                if observed.get(_key):
-                    CURRENT_STREAM_INFO[_key] = observed[_key]
-            logger.info("Radio technical probe observed: %s", observed)
+            def _tm_commit_radio_probe():
+                current = CURRENT_RADIO if RADIO_MODE else None
+                current_url = str((current or {}).get("url", "") or "")
+                if current_url != _url:
+                    logger.debug("Discarding stale radio technical probe result for %s", _url)
+                    return
+                codec = str(observed.get("codec", "") or "").strip()
+                sample_rate = int(observed.get("sample_rate", 0) or 0)
+                bit_depth = int(observed.get("bit_depth", 0) or 0)
+                if codec:
+                    CURRENT_STREAM_INFO["codec"] = codec
+                if sample_rate:
+                    CURRENT_STREAM_INFO["sample_rate"] = sample_rate
+                if bit_depth:
+                    CURRENT_STREAM_INFO["bit_depth"] = bit_depth
+                if observed.get("radio_observed_rate_confidence"):
+                    CURRENT_STREAM_INFO["radio_observed_rate_confidence"] = observed["radio_observed_rate_confidence"]
+                logger.info("Radio technical probe observed: %s", observed)
+            _TM_COORDINATOR.run_if_current(_tm_ticket, _tm_commit_radio_probe)
         except Exception as e:
             logger.debug("Radio technical probe failed for %s: %s", _url, e)
 
@@ -11530,23 +13842,24 @@ def play_radio_station(station, token=None, reason="radio playback"):
     ).start()
 
     def _on_metadata_update(meta):
-        global CURRENT_RADIO_METADATA
-        CURRENT_RADIO_METADATA = meta
-        logger.info("Radio metadata observed: station=%s raw=%r artist=%r title=%r",
-                    station.get("name", ""), meta.get("raw", ""), meta.get("artist", ""), meta.get("title", ""))
-        if is_radio_paradise_metadata_stream:
-            logger.info(
-                "Radio Paradise metadata diagnostic: final metadata state written artist=%r title=%r raw=%r",
-                meta.get("artist", ""),
-                meta.get("title", ""),
-                meta.get("raw", ""),
-            )
-        _schedule_radio_artwork_lookup(meta)
-        handle_radio_scrobble_metadata(meta)
+        def _tm_commit_radio_metadata():
+            global CURRENT_RADIO_METADATA
+            CURRENT_RADIO_METADATA = meta
+            logger.info("Radio metadata observed: station=%s raw=%r artist=%r title=%r",
+                        station.get("name", ""), meta.get("raw", ""), meta.get("artist", ""), meta.get("title", ""))
+            if is_radio_paradise_metadata_stream:
+                logger.info(
+                    "Radio Paradise metadata diagnostic: final metadata state written artist=%r title=%r raw=%r",
+                    meta.get("artist", ""), meta.get("title", ""), meta.get("raw", ""),
+                )
+            _schedule_radio_artwork_lookup(meta)
+            handle_radio_scrobble_metadata(meta)
+        _TM_COORDINATOR.run_if_current(_tm_ticket, _tm_commit_radio_metadata)
 
     def _log_if_no_radio_metadata():
         try:
-            same_station = RADIO_MODE and str((CURRENT_RADIO or {}).get("url", "") or "") == stream_url
+            same_station = (_TM_COORDINATOR.is_current(_tm_ticket)
+                and RADIO_MODE and str((CURRENT_RADIO or {}).get("url", "") or "") == stream_url)
             if same_station and not (CURRENT_RADIO_METADATA or {}).get("raw"):
                 logger.info(
                     "Radio metadata not observed yet for station=%s. Station logo fallback is expected; this stream may need an ICY/Shoutcast metadata resolver or may not expose now-playing text on this URL.",
@@ -11558,26 +13871,34 @@ def play_radio_station(station, token=None, reason="radio playback"):
 
     GLib.timeout_add(12000, _log_if_no_radio_metadata)
 
-    if getattr(player, "exclusive_lock_mode", False):
+    def _tm_commit_radio_player():
         with _RADIO_START_LOCK:
             if token != _RADIO_START_TOKEN:
-                logger.info("Radio immediate start skipped: stale token for %s", station.get("name") or station_key)
                 return False
+        _set_player_live_radio_mode(player, True)
+        logger.info("Radio load live=True uri=%s", stream_url)
+        player.load(stream_url)
+        player.play()
+        if "_TM_EOS_GATE" in globals():
+            _TM_EOS_GATE.bind(player, _tm_ticket)
+        _METADATA_REGISTRY.attach(stream_url, _on_metadata_update, station)
+        if switching_radio:
+            logger.info("Radio switch stop/load done: %s", station.get("name") or station_key)
+        return True
+
+    if getattr(player, "exclusive_lock_mode", False):
         try:
-            _set_player_live_radio_mode(player, True)
-            logger.info("Radio load live=True uri=%s", stream_url)
-            player.load(stream_url)
-            player.play()
-            _METADATA_REGISTRY.attach(stream_url, _on_metadata_update, station)
-            if switching_radio:
-                logger.info("Radio switch stop/load done: %s", station.get("name") or station_key)
+            if not _TM_COORDINATOR.commit_if_current(_tm_ticket, _tm_commit_radio_player):
+                logger.info("Radio immediate start refused: stale generation or station token")
         finally:
             _finish_radio_start(token)
     else:
         def _radio_start_step1():
+            if not _TM_COORDINATOR.is_current(_tm_ticket):
+                return False
             with _RADIO_START_LOCK:
                 if token != _RADIO_START_TOKEN:
-                    logger.info("Radio output prep skipped: stale token for %s", station.get("name") or station_key)
+                    logger.info("Radio output prep skipped: stale station token")
                     return False
             try:
                 _ensure_audio_output_for_playback(reason)
@@ -11585,9 +13906,11 @@ def play_radio_station(station, token=None, reason="radio playback"):
                 _finish_radio_start(token)
             return False
         def _radio_start_step2():
+            if not _TM_COORDINATOR.is_current(_tm_ticket):
+                return False
             with _RADIO_START_LOCK:
                 if token != _RADIO_START_TOKEN:
-                    logger.info("Radio stream load skipped: stale token for %s", station.get("name") or station_key)
+                    logger.info("Radio stream load skipped: stale station token")
                     return False
             try:
                 _require_audio_output_for_playback(reason)
@@ -11595,13 +13918,8 @@ def play_radio_station(station, token=None, reason="radio playback"):
                 _finish_radio_start(token)
                 return False
             try:
-                _set_player_live_radio_mode(player, True)
-                logger.info("Radio load live=True uri=%s", stream_url)
-                player.load(stream_url)
-                player.play()
-                _METADATA_REGISTRY.attach(stream_url, _on_metadata_update, station)
-                if switching_radio:
-                    logger.info("Radio switch stop/load done: %s", station.get("name") or station_key)
+                if not _TM_COORDINATOR.commit_if_current(_tm_ticket, _tm_commit_radio_player):
+                    logger.info("Radio delayed load refused: superseded generation")
             finally:
                 _finish_radio_start(token)
             return False
@@ -11610,26 +13928,31 @@ def play_radio_station(station, token=None, reason="radio playback"):
     return False
 
 
-def stop_radio():
+def stop_radio(_tm_ticket=None):
+    """Stop only the Radio generation selected by the original caller."""
     global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA, _RADIO_SCROBBLE_CURRENT_KEY
-    player = APP_INSTANCE.player
-    _cancel_pending_radio_start()
-    _set_radio_switching_guard()
-    try:
-        player.stop()
-    except Exception as e:
-        logger.debug("player.stop() during stop_radio failed: %s", e)
-    _METADATA_REGISTRY.detach()
-    CURRENT_RADIO_METADATA = {}
-    _RADIO_SCROBBLE_CURRENT_KEY = None
-    cancel_scrobble()
-    _set_current_radio_artwork({})
-    RADIO_MODE    = False
-    CURRENT_RADIO = None
-    _set_player_live_radio_mode(player, False)
-    # Radio stop is an intentional playback stop, so let the existing idle
-    # release path park the DAC/output shortly after the stream has stopped.
-    _schedule_idle_release(5)
+    if (_tm_ticket is None or _tm_ticket.origin != Origin.RADIO):
+        return False
+
+    def _tm_stop_radio_player():
+        global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA, _RADIO_SCROBBLE_CURRENT_KEY
+        player = APP_INSTANCE.player
+        _cancel_pending_radio_start()
+        _set_radio_switching_guard()
+        try:
+            player.stop()
+        except Exception as e:
+            logger.debug("player.stop() during stop_radio failed: %s", e)
+        _METADATA_REGISTRY.detach()
+        CURRENT_RADIO_METADATA = {}
+        _RADIO_SCROBBLE_CURRENT_KEY = None
+        cancel_scrobble()
+        _set_current_radio_artwork({})
+        RADIO_MODE = False
+        CURRENT_RADIO = None
+        _set_player_live_radio_mode(player, False)
+        _schedule_idle_release(5)
+    return _TM_COORDINATOR.stop_if_current(_tm_ticket, _tm_stop_radio_player)
 
 
 def _radio_standby_payload():
@@ -11651,21 +13974,26 @@ def _radio_standby_payload():
     except Exception:
         pass
 
-    # Standby has now confirmed that Radio is not actively playing. Invalidate
-    # any queued GLib start step before stopping and clearing the Radio context.
-    _cancel_pending_radio_start()
+    ticket = _TM_COORDINATOR.current_ticket()
+    if ticket is None or ticket.origin != Origin.RADIO:
+        return {"ok": True, "cleared": False, "reason": "radio_not_owner"}
 
-    try:
-        player.stop()
-    except Exception as e:
-        logger.debug("player.stop() during radio standby failed: %s", e)
+    def _tm_standby_radio_player():
+        global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID, PAUSED_PIPELINE_RELEASED
+        _cancel_pending_radio_start()
+        try:
+            player.stop()
+        except Exception as e:
+            logger.debug("player.stop() during radio standby failed: %s", e)
+        PAUSED_PLAYBACK_POSITION = 0.0
+        PAUSED_PLAYBACK_TRACK_ID = None
+        PAUSED_PIPELINE_RELEASED = False
+        cancel_scrobble()
+        _reset_idle_playback_context()
+        _schedule_idle_release(5)
 
-    PAUSED_PLAYBACK_POSITION = 0.0
-    PAUSED_PLAYBACK_TRACK_ID = None
-    PAUSED_PIPELINE_RELEASED = False
-    cancel_scrobble()
-    _reset_idle_playback_context()
-    _schedule_idle_release(5)
+    if not _TM_COORDINATOR.stop_if_current(ticket, _tm_standby_radio_player):
+        return {"ok": True, "cleared": False, "reason": "superseded_generation"}
     return {"ok": True, "cleared": True, "result": "idle"}
 
 
@@ -12969,8 +15297,23 @@ def _append_infinite_play_recommendations(
     autoplay=False,
     mode=None,
     provider=None,
+    _tm_ticket=None,
+    _eos=None,
 ):
-    global PLAY_QUEUE, ORIGINAL_QUEUE, PLAY_QUEUE_META_CACHE
+    global PLAY_QUEUE, ORIGINAL_QUEUE, PLAY_QUEUE_META_CACHE, INFINITE_PLAY_HISTORY
+
+    # EOS-initiated autoplay must carry its NORMAL recording generation all
+    # the way from the EOS ingress through the network fetch and queue append.
+    # The proactive user-triggered, non-autoplay refill remains unchanged.
+    if autoplay and (not isinstance(_tm_ticket, PlaybackTicket)
+                     or _tm_ticket.origin != Origin.NORMAL
+                     or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        return {"ok": False, "error": "superseded_infinite_play", "added": 0}
+
+    if _eos is not None:
+        if not autoplay or (seed_id is not None and str(seed_id) != _tm_ticket.recording_id):
+            return {"ok": False, "error": "superseded_infinite_play", "added": 0}
+        seed_id = _tm_ticket.recording_id
 
     try:
         if not seed_id:
@@ -13054,6 +15397,30 @@ def _append_infinite_play_recommendations(
             mode or _tidal_infinite_play_mode()
         )
 
+        def policy_current_locked():
+            return (
+                bool(_APP_SETTINGS.get("tidal_infinite_play"))
+                and _normalise_tidal_infinite_play_mode(
+                    _APP_SETTINGS.get("tidal_infinite_play_mode")) == mode
+                and _APP_SETTINGS.get("infinite_play_last_streaming_provider") == provider
+            )
+
+        if _eos is not None:
+            eligible = False
+
+            def admit_recommendations():
+                nonlocal eligible
+                with _QUEUE_LOCK:
+                    if _tm_infinite_play_seed_current_locked(_tm_ticket, seed_id, provider):
+                        with _APP_SETTINGS_LOCK:
+                            if policy_current_locked():
+                                eligible = _eos("recommend", lambda: None, prepared=True,
+                                                context=("seed", seed_id, provider))
+
+            _TM_COORDINATOR.run_if_current(_tm_ticket, admit_recommendations)
+            if not eligible:
+                return {"ok": False, "error": "superseded_infinite_play", "added": 0}
+
         new_tracks = _recommended_tracks_for_seed(
             seed_id,
             limit=max(limit * 2, 12),
@@ -13068,92 +15435,176 @@ def _append_infinite_play_recommendations(
                 "added": 0,
             }
 
-        with _QUEUE_LOCK:
-            existing = {
-                str(track_id)
-                for track_id in PLAY_QUEUE
-            }
+        provider_current = _eos is None or provider == _effective_infinite_play_provider()
+        added = 0
+        next_idx = None
+        next_recording = None
+        rejected = {"stale_queue": False, "stale_eos": False}
 
-            seed_meta = dict(
-                PLAY_QUEUE_META_CACHE.get(
-                    seed_id,
-                    {},
+        def append_under_generation_lock():
+            nonlocal added, next_idx, next_recording
+            with _QUEUE_LOCK:
+                if _eos is not None:
+                    if (not provider_current
+                            or not _tm_infinite_play_seed_current_locked(_tm_ticket, seed_id, provider)):
+                        rejected["stale_queue"] = True
+                        return
+                elif autoplay and _tm_ticket is not None:
+                    # The same ticket may still be active after an explicit
+                    # queue edit. Its EOS tail must remain the current tail;
+                    # never append and autoplay behind changed user choices.
+                    if (not (0 <= QUEUE_INDEX < len(PLAY_QUEUE))
+                            or QUEUE_INDEX != len(PLAY_QUEUE) - 1
+                            or str(PLAY_QUEUE[QUEUE_INDEX]) != seed_id):
+                        rejected["stale_queue"] = True
+                        return
+                existing = {
+                    str(track_id)
+                    for track_id in PLAY_QUEUE
+                }
+
+                seed_meta = dict(
+                    PLAY_QUEUE_META_CACHE.get(
+                        seed_id,
+                        {},
+                    )
+                    or {}
                 )
-                or {}
-            )
 
-            filtered = _select_infinite_play_diverse_tracks(
-                new_tracks,
-                limit=limit,
-                mode=mode,
-                recent_history=list(
-                    INFINITE_PLAY_HISTORY
-                ),
-                existing_ids=existing,
-                previous_entry=seed_meta,
-            )
+                filtered = _select_infinite_play_diverse_tracks(
+                    new_tracks,
+                    limit=limit,
+                    mode=mode,
+                    recent_history=list(
+                        INFINITE_PLAY_HISTORY
+                    ),
+                    existing_ids=existing,
+                    previous_entry=seed_meta,
+                )
 
-            if not filtered:
-                logger.warning(
-                    "Infinite Play: diversity selector found "
-                    "no usable tracks provider=%s mode=%s "
-                    "candidates=%d history=%d",
+                if not filtered:
+                    logger.warning(
+                        "Infinite Play: diversity selector found "
+                        "no usable tracks provider=%s mode=%s "
+                        "candidates=%d history=%d",
+                        provider,
+                        mode,
+                        len(new_tracks),
+                        len(INFINITE_PLAY_HISTORY),
+                    )
+                    return {
+                        "ok": False,
+                        "error": "no usable recommended tracks",
+                        "added": 0,
+                    }
+
+                def append_tracks():
+                    nonlocal added, next_idx
+                    insert_start = len(PLAY_QUEUE)
+                    added = 0
+                    added_tracks = []
+
+                    for track in filtered[:limit]:
+                        meta = _infinite_play_queue_meta(
+                            track,
+                            provider,
+                        )
+
+                        if not meta:
+                            continue
+
+                        track_id = str(
+                            meta.get("id")
+                            or ""
+                        ).strip()
+
+                        if not track_id:
+                            continue
+
+                        PLAY_QUEUE.append(track_id)
+                        ORIGINAL_QUEUE.append(track_id)
+                        PLAY_QUEUE_META_CACHE[
+                            track_id
+                        ] = meta
+
+                        added_tracks.append(track)
+                        added += 1
+
+                    _record_infinite_play_history_tracks(
+                        added_tracks
+                    )
+                    next_idx = insert_start
+
+                if _eos is None:
+                    append_tracks()
+                else:
+                    next_queue = list(PLAY_QUEUE)
+                    next_original = list(ORIGINAL_QUEUE)
+                    next_cache = dict(PLAY_QUEUE_META_CACHE)
+                    next_history = list(INFINITE_PLAY_HISTORY)
+                    for track in filtered[:limit]:
+                        meta = _infinite_play_queue_meta(track, provider)
+                        track_id = str(meta.get("id") or "").strip() if meta else ""
+                        if not track_id:
+                            continue
+                        next_queue.append(track_id)
+                        next_original.append(track_id)
+                        next_cache[track_id] = meta
+                        entry = _infinite_play_history_entry_from_track(track)
+                        if entry["id"]:
+                            next_history.append(entry)
+                    if len(next_queue) == len(PLAY_QUEUE):
+                        return
+                    if len(next_history) > INFINITE_PLAY_HISTORY_LIMIT:
+                        del next_history[:-INFINITE_PLAY_HISTORY_LIMIT]
+                    first = len(PLAY_QUEUE)
+                    count = len(next_queue) - first
+                    first_recording = next_queue[first]
+
+                    def publish_append():
+                        global PLAY_QUEUE, ORIGINAL_QUEUE, PLAY_QUEUE_META_CACHE, INFINITE_PLAY_HISTORY
+                        nonlocal added, next_idx, next_recording
+                        PLAY_QUEUE = next_queue
+                        ORIGINAL_QUEUE = next_original
+                        PLAY_QUEUE_META_CACHE = next_cache
+                        INFINITE_PLAY_HISTORY = next_history
+                        added, next_idx, next_recording = count, first, first_recording
+
+                    first_source = _queue_item_source(first_recording, next_cache[first_recording])
+                    with _APP_SETTINGS_LOCK:
+                        if not policy_current_locked() or not _eos(
+                            "append", publish_append, prepared=True, context=(
+                                "seed", seed_id, provider,
+                                ("queue", first, first_recording, first_source),
+                            ),
+                        ):
+                            rejected["stale_eos"] = True
+                            return
+
+                logger.info(
+                    "Infinite Play diversity: provider=%s "
+                    "mode=%s selected=%d candidates=%d "
+                    "history=%d",
                     provider,
                     mode,
+                    added,
                     len(new_tracks),
                     len(INFINITE_PLAY_HISTORY),
                 )
-                return {
-                    "ok": False,
-                    "error": "no usable recommended tracks",
-                    "added": 0,
-                }
 
-            insert_start = len(PLAY_QUEUE)
-            added = 0
-            added_tracks = []
 
-            for track in filtered[:limit]:
-                meta = _infinite_play_queue_meta(
-                    track,
-                    provider,
-                )
-
-                if not meta:
-                    continue
-
-                track_id = str(
-                    meta.get("id")
-                    or ""
-                ).strip()
-
-                if not track_id:
-                    continue
-
-                PLAY_QUEUE.append(track_id)
-                ORIGINAL_QUEUE.append(track_id)
-                PLAY_QUEUE_META_CACHE[
-                    track_id
-                ] = meta
-
-                added_tracks.append(track)
-                added += 1
-
-            _record_infinite_play_history_tracks(
-                added_tracks
-            )
-            next_idx = insert_start
-
-            logger.info(
-                "Infinite Play diversity: provider=%s "
-                "mode=%s selected=%d candidates=%d "
-                "history=%d",
-                provider,
-                mode,
-                added,
-                len(new_tracks),
-                len(INFINITE_PLAY_HISTORY),
-            )
+        # Use coordinator -> queue lock ordering, the same ordering used for
+        # ordinary Next/Previous. No lock inversion through the queue lock.
+        if _tm_ticket is not None:
+            if not _TM_COORDINATOR.run_if_current(
+                    _tm_ticket, append_under_generation_lock):
+                return {"ok": False, "error": "superseded_infinite_play", "added": 0}
+        else:
+            append_under_generation_lock()
+        if rejected["stale_eos"]:
+            return {"ok": False, "error": "superseded_infinite_play", "added": 0}
+        if rejected["stale_queue"]:
+            return {"ok": False, "error": "changed_infinite_play_queue", "added": 0}
 
         if added <= 0:
             logger.warning(
@@ -13176,11 +15627,14 @@ def _append_infinite_play_recommendations(
             mode,
         )
 
-        if autoplay:
-            GLib.idle_add(
-                lambda: play_queue_index(
-                    next_idx
-                )
+        if autoplay and getattr(_eos, "cancel_handoff", None) is None:
+            # A worker may finish AFTER another origin has claimed audio.
+            # The already accepted successor helper revalidates both ticket
+            # and queue target before creating any new playback generation.
+            _tm_schedule_normal_queue_transition(
+                next_idx, _tm_ticket, **(
+                    {"_eos": _eos, "expected_target_id": next_recording} if _eos is not None else {}
+                ),
             )
 
         return {
@@ -13209,11 +15663,17 @@ def _coordinated_infinite_play_refill(
     limit=10,
     autoplay=False,
     mode=None,
+    _tm_ticket=None,
+    _eos=None,
 ):
     """Serialize provider-aware generation across proactive refill and EOS."""
     mode = _normalise_tidal_infinite_play_mode(
         mode or _tidal_infinite_play_mode()
     )
+    if autoplay and (not isinstance(_tm_ticket, PlaybackTicket)
+                     or _tm_ticket.origin != Origin.NORMAL
+                     or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        return {"ok": False, "error": "superseded_infinite_play", "added": 0}
 
     with _INFINITE_PLAY_GENERATION_LOCK:
         if not _tidal_infinite_play_enabled():
@@ -13271,6 +15731,11 @@ def _coordinated_infinite_play_refill(
             active_id = str(
                 PLAY_QUEUE[active_index]
             )
+            if _eos is not None:
+                if (not autoplay or active_id != _tm_ticket.recording_id
+                        or (seed_id is not None and str(seed_id) != _tm_ticket.recording_id)):
+                    return {"ok": False, "error": "superseded_infinite_play", "added": 0}
+                seed_id = _tm_ticket.recording_id
             active_meta = (
                 PLAY_QUEUE_META_CACHE.get(
                     active_id,
@@ -13330,11 +15795,16 @@ def _coordinated_infinite_play_refill(
                     queue_length,
                 )
 
-                if autoplay:
+                if autoplay and getattr(_eos, "cancel_handoff", None) is None:
+                    # Already-filled branch runs under _QUEUE_LOCK: defer
+                    # successor arbitration to GLib, never acquire the
+                    # coordinator lock in inverted queue -> coordinator order.
+                    next_id = str(PLAY_QUEUE[next_index])
                     GLib.idle_add(
-                        lambda idx=next_index: (
-                            play_queue_index(idx)
-                        )
+                        lambda idx=next_index, ticket=_tm_ticket, expected_id=next_id:
+                            (_tm_schedule_normal_queue_transition(
+                                idx, ticket, expected_target_id=expected_id,
+                                **({"_eos": _eos} if _eos is not None else {})), False)[1]
                     )
 
                 return {
@@ -13357,8 +15827,8 @@ def _coordinated_infinite_play_refill(
                     active_id,
                 )
 
-            # Active queue tail is authoritative.
-            seed_id = active_id
+            if _eos is None:
+                seed_id = active_id
 
         return _append_infinite_play_recommendations(
             seed_id=seed_id,
@@ -13366,91 +15836,320 @@ def _coordinated_infinite_play_refill(
             autoplay=autoplay,
             mode=mode,
             provider=effective_provider,
+            _tm_ticket=_tm_ticket,
+            **({"_eos": _eos} if _eos is not None else {}),
         )
 
 
 
-def _autofill_queue():
-    """Fetch recommendations at queue end without racing proactive refill."""
+def _autofill_queue(_tm_ticket=None, _eos=None):
+    """Fetch and append recommendations only for the originating NORMAL EOS."""
+    cancel = getattr(_eos, "cancel_handoff", None)
+    if (not isinstance(_tm_ticket, PlaybackTicket)
+            or _tm_ticket.origin != Origin.NORMAL
+            or not _TM_COORDINATOR.is_current(_tm_ticket)):
+        if cancel is not None:
+            cancel()
+        return
     try:
         result = _coordinated_infinite_play_refill(
             limit=10,
             autoplay=True,
             mode=_tidal_infinite_play_mode(),
+            _tm_ticket=_tm_ticket,
+            **({"_eos": _eos} if _eos is not None else {}),
         )
         if not result.get("ok"):
+            if _eos is not None and cancel is None:
+                with _QUEUE_LOCK:
+                    destination = _tm_natural_queue_destination_locked(_tm_ticket)
+                if destination is not None and destination[0] == "queue":
+                    _tm_schedule_natural_queue_effect(_tm_ticket, _eos, successor_only=True)
             logger.info(
                 "Autofill did not extend queue: %s",
                 result.get("error") or "unknown error",
             )
     except Exception as e:
         logger.warning("Autofill failed: %s", e)
+    finally:
+        if cancel is not None:
+            # After provider work, let one callback arbitrate the successor
+            # or retire the untransferred reservation under existing ownership.
+            _tm_schedule_natural_queue_effect(_tm_ticket, _eos, successor_only=True)
 
 
 def install_eos_hook():
-    player   = APP_INSTANCE.player
+    """Bind a native completion to the current playback ticket."""
+    player = APP_INSTANCE.player
     original = player._on_eos_callback
+    player._eos_ticket_required = True
 
     def eos_callback(*args, **kwargs):
-        if _radio_eos_should_ignore():
-            logger.info("Radio EOS ignored: live stream")
+        receipt = getattr(player, "_tm_completion_receipt", None)
+        binding = _TM_EOS_GATE.snapshot()
+        if (receipt is None or binding is None or binding.player is not player
+                or binding.native_epoch != receipt.epoch):
+            logger.info("Discarded EOS: unbound native completion")
             return
+        epoch = receipt.epoch
 
-        if original:
-            original(*args, **kwargs)
+        def application_owner_current():
+            return (_TM_COORDINATOR.is_current(binding.ticket)
+                    and getattr(APP_INSTANCE, "player", None) is player
+                    and _TM_EOS_GATE.snapshot() is binding
+                    and player._rust is receipt.core and not receipt.core._closed)
 
-        if _qobuz_playback_is_active():
-            queued_qobuz_id = _qobuz_active_queue_id()
-            qobuz_eos_target = ""
-            qobuz_eos_replacement_request = None
+        def commit(stage, effect, *, validate=None, prepared=False, after=None, context=None):
+            # Each caller already holds the coordinator lock for binding.ticket.
+            with receipt.core._call_lock:
+                if (not prepared or not application_owner_current()
+                        or (validate is not None and not validate())
+                        or not receipt.claim(player, stage)):
+                    return False
+                effect()
+                if after is not None:
+                    after()
+                return True
 
-            if (
-                queued_qobuz_id
-                and "_qobuz_next_replacement_target_queue_id" in globals()
-                and "_prepare_qobuz_replacement_pending" in globals()
-            ):
-                qobuz_eos_target = _qobuz_next_replacement_target_queue_id()
-                if qobuz_eos_target:
-                    qobuz_eos_replacement_request = (
-                        _prepare_qobuz_replacement_pending(
-                            qobuz_eos_target,
-                            "qobuz-queue-eos",
+        def _dispatch(ticket):
+            if not commit("application_delivery", player._commit_eos_delivery, prepared=True):
+                return
+            if ticket.origin == Origin.RADIO or _radio_eos_should_ignore():
+                logger.info("Radio EOS ignored: live stream")
+                return
+            if ticket.origin == Origin.TIME_MACHINE:
+                # NativeEOSGate holds the coordinator lock while invoking us.
+                # Planner lock ordering is planner -> coordinator, therefore
+                # schedule rather than re-enter the planner synchronously.
+                def commit_tm(effect, *, validate, retiring):
+                    settled = False
+
+                    def settle():
+                        nonlocal settled
+                        try:
+                            settled = bool(player.stop(_from_eos=True))
+                        except Exception as exc:
+                            logger.debug(
+                                "TM natural retirement Stop failed: %s", type(exc).__name__,
+                            )
+
+                    accepted = commit("advance", effect, validate=validate, prepared=True,
+                                      after=settle if retiring else None)
+                    return accepted and (not retiring or settled)
+
+                def advance_after_eos(expected=ticket):
+                    try:
+                        result = _time_machine_transport_planner().advance(
+                            expected, natural_end=True, eos_guard=commit_tm,
                         )
+                    except Exception as exc:
+                        logger.warning(
+                            "TM native EOS advance failed: generation=%s error=%s",
+                            expected.generation, type(exc).__name__,
+                        )
+                        return False
+                    outcome = (
+                        result.get("outcome")
+                        if isinstance(result, dict) else "invalid_result"
                     )
+                    logger.info(
+                        "TM native EOS advance result: generation=%s outcome=%s",
+                        expected.generation, outcome,
+                    )
+                    return False
 
-            try:
-                player.stop()
-            except Exception as exc:
-                logger.debug(
-                    "Qobuz EOS transport settle stop failed safely: %s",
-                    exc,
-                )
-
-            if queued_qobuz_id:
-                if qobuz_eos_replacement_request is not None:
-                    _invalidate_qobuz_playback(
-                        "qobuz-queue-eos",
-                        preserve_replacement=True,
+                source_id = GLib.idle_add(advance_after_eos)
+                if source_id:
+                    logger.info(
+                        "TM authenticated native EOS queued: generation=%s",
+                        ticket.generation,
                     )
                 else:
-                    # Compatibility path for the established isolated Q5
-                    # harness and for a genuine no-target queue end.
-                    _invalidate_qobuz_playback("qobuz-queue-eos")
-                logger.info(
-                    "Queued Qobuz EOS advancing shared queue: %s",
-                    queued_qobuz_id,
-                )
-                play_next_track()
+                    logger.warning(
+                        "TM native EOS advance not queued: generation=%s",
+                        ticket.generation,
+                    )
+                return
+            if ticket.origin not in (Origin.NORMAL, Origin.DIRECT):
                 return
 
-            logger.info(
-                "Direct Qobuz proof EOS observed; transport settled and "
-                "shared queue advance skipped"
-            )
-            return
+            if "_tm_full_listen_complete" in globals():
+                _tm_full_listen_complete(
+                    ticket, player=player, boundary="native_eos",
+                    expected_epoch=epoch, _receipt=receipt,
+                )
 
-        logger.info("SROVA EOS callback advancing queue")
-        play_next_track()
+            # The historical app callback executes only once the active
+            # generation has been authenticated by the native and coordinator
+            # gates. Preserve the existing Qobuz replacement ordering.
+            if (original and not (
+                ticket.origin == Origin.DIRECT
+                and str(ticket.recording_id).startswith("qobuz:")
+            )):
+                original(*args, **kwargs)
+
+            if _qobuz_playback_is_active():
+                queued_qobuz_id = _qobuz_active_queue_id()
+                stopped = False
+
+                def stop_for_qobuz():
+                    nonlocal stopped
+                    try:
+                        stopped = player.stop(_from_eos=True) is True
+                    except Exception as exc:
+                        logger.debug("Qobuz EOS transport settle stop failed: %s", exc)
+
+                if queued_qobuz_id:
+                    core = receipt.core
+                    with _QUEUE_LOCK:
+                        index, mode = QUEUE_INDEX, REPEAT_MODE
+                        if (ticket.recording_id != queued_qobuz_id
+                                or not 0 <= index < len(PLAY_QUEUE)
+                                or str(PLAY_QUEUE[index]) != queued_qobuz_id):
+                            return
+                        next_index = index if mode == "one" else index + 1
+                        if mode == "all" and next_index == len(PLAY_QUEUE):
+                            next_index = 0
+                        seed = ("seed", queued_qobuz_id, "qobuz")
+                        target = None
+                        replacement = ""
+                        if next_index < len(PLAY_QUEUE):
+                            wanted = str(PLAY_QUEUE[next_index])
+                            source = _queue_item_source(wanted, PLAY_QUEUE_META_CACHE.get(wanted, {}) or {})
+                            target = ("queue", next_index, wanted, source)
+                            if source == "qobuz":
+                                replacement = wanted
+
+                        with core._call_lock:
+                            with _QOBUZ_PLAYBACK_BRIDGE_LOCK:
+                                if (not application_owner_current() or not _qobuz_playback_is_active()
+                                        or _qobuz_active_queue_id() != queued_qobuz_id):
+                                    return
+                                stop_cut = core._completion_cut + 1
+                                stop_epoch = receipt.epoch + 1
+                                post_stop = (stop_epoch, stop_cut)
+                                allowed, qobuz_eos_replacement_request = _prepare_qobuz_replacement_pending(
+                                    replacement, "qobuz-queue-eos",
+                                    admit=lambda: receipt.claim(player, "qobuz_stop"),
+                                )
+                                if not allowed:
+                                    return
+                            stop_for_qobuz()
+                            observed = core.get_media_epoch() if stopped else None
+                            if (type(observed) is int and observed > 0
+                                    and (observed, core._completion_cut) == post_stop):
+                                receipt.after_stop = post_stop
+
+                    used = set()
+                    cancelled = False
+
+                    def cancel_handoff():
+                        nonlocal cancelled
+                        with core._call_lock:
+                            if "advance" in used:
+                                return
+                            cancelled = True
+                        if qobuz_eos_replacement_request is not None:
+                            _clear_qobuz_replacement_pending(
+                                "qobuz-queue-eos-handoff-failed",
+                                request_id=qobuz_eos_replacement_request, require_unbound=True,
+                            )
+
+                    if receipt.after_stop is None:
+                        cancel_handoff()
+                    if qobuz_eos_replacement_request is not None:
+                        _invalidate_qobuz_playback("qobuz-queue-eos", preserve_replacement=True)
+                    else:
+                        _invalidate_qobuz_playback("qobuz-queue-eos")
+                    if receipt.after_stop is None:
+                        logger.warning(
+                            "Queued Qobuz EOS handoff failed: queue_id=%s native_stop=%s",
+                            queued_qobuz_id, stopped,
+                        )
+                        return
+
+                    def handoff(stage, publish, *, prepared=False, after=None, context=None):
+                        # These stages enter with coordinator -> queue already held.
+                        destination = _tm_natural_queue_destination_locked(ticket)
+                        tail = destination == ("end",)
+                        allowed = False
+                        if stage == "advance" and context is not None and context == destination:
+                            allowed = context[0] == "queue" or (tail and "recommend" not in used)
+                        elif stage == "recommend":
+                            allowed = tail and context == seed
+                        elif stage == "append":
+                            allowed = (tail and "recommend" in used and isinstance(context, tuple)
+                                       and len(context) == 4 and context[:3] == seed)
+                        with core._call_lock, _QOBUZ_REPLACEMENT_LOCK:
+                            pending = _QOBUZ_REPLACEMENT_PENDING
+                            matching_replacement = (
+                                pending is None if qobuz_eos_replacement_request is None else
+                                isinstance(pending, dict)
+                                and pending.get("request_id") == qobuz_eos_replacement_request
+                                and pending.get("target_queue_id") == replacement
+                                and pending.get("generation") is None
+                                and pending.get("eos_handoff") is True
+                            )
+                            if (prepared and not cancelled and allowed and stage not in used
+                                    and matching_replacement and application_owner_current()
+                                    and (core.get_media_epoch(), core._completion_cut) == post_stop):
+                                used.add(stage)
+                                if stage == "advance" and pending is not None:
+                                    if context[0] == "queue" and context[3] == "qobuz":
+                                        pending["target_queue_id"] = context[2]
+                                        del pending["eos_handoff"]
+                                        handoff.replacement_request = qobuz_eos_replacement_request
+                                    else:
+                                        _clear_qobuz_replacement_pending(
+                                            "qobuz-queue-eos-destination-changed",
+                                            request_id=qobuz_eos_replacement_request, require_unbound=True,
+                                        )
+                                publish()
+                                if getattr(handoff, "replacement_request", None) is not None:
+                                    pending["eos_successor"] = _TM_COORDINATOR.current_ticket()
+                                # A scoped end is already natively stopped.
+                                return True
+                        cancel_handoff()
+                        return False
+
+                    handoff.cancel_handoff = cancel_handoff
+                    logger.info("Queued Qobuz EOS advancing shared queue: %s", queued_qobuz_id)
+                    try:
+                        if target is None:
+                            play_next_track(_tm_ticket=ticket, _eos=handoff)
+                        elif not _tm_schedule_normal_queue_transition(
+                            target[1], ticket, expected_target_id=target[2], _eos=handoff,
+                        ):
+                            cancel_handoff()
+                    except BaseException:
+                        cancel_handoff()
+                        raise
+                    return
+
+                if not _TM_COORDINATOR.stop_if_current(
+                    ticket, stop_for_qobuz, eos_guard=commit, eos_stage="qobuz_stop",
+                ):
+                    return
+
+                # Native EOS already authenticated this DIRECT recording.
+                # Retire its ticket and release only its own Q4 resource.
+                # Neither normal queue nor TM collection is advanced.
+                _invalidate_qobuz_playback("qobuz-direct-eos")
+                _reset_idle_playback_context()
+                _schedule_idle_release(
+                    1, _tm_idle_generation=_TM_COORDINATOR.snapshot()["playback_generation"],
+                )
+                logger.info(
+                    "Direct Qobuz proof EOS observed; transport settled, "
+                    "DIRECT generation retired and shared queue unchanged"
+                )
+                return
+
+            logger.info("Authenticated SROVA EOS callback advancing queue")
+            play_next_track(_tm_ticket=ticket, _eos=commit)
+
+        if not _TM_EOS_GATE.dispatch(player, epoch, _dispatch):
+            logger.info("Discarded EOS: unbound native epoch or stale playback generation")
 
     player._on_eos_callback = eos_callback
 
@@ -13463,13 +16162,83 @@ def _cancel_idle_release():
         IDLE_RELEASE_TIMER = None
 
 
-def _schedule_idle_release(delay_s=5):
-    """Release the DAC after delay_s seconds of inactivity (like squeezelite -C 5)."""
+def _schedule_idle_release(delay_s=5, _tm_ticket=None, _tm_idle_generation=None):
+    """Release the idle DAC, with optional TM ticket fencing for delayed Stop.
+
+    All existing non-TM call sites retain their unchanged legacy behaviour.
+    TM release runs on the GLib loop and rechecks ownership/paused phase at
+    execution, not solely when its threading.Timer was created.
+    """
     global IDLE_RELEASE_TIMER, PAUSED_PIPELINE_RELEASED
+    if _tm_ticket is not None and _tm_idle_generation is not None:
+        raise ValueError("conflicting_tm_idle_release_owners")
     PAUSED_PIPELINE_RELEASED = False
     _cancel_idle_release()
+    timer_identity = []
     def _do_release():
         global IDLE_RELEASE_TIMER, PAUSED_PIPELINE_RELEASED
+        if _tm_idle_generation is not None:
+            # A cancelled Timer can still run; it must not clear the newer
+            # timer or execute Rust/ALSA calls from its own worker thread.
+            if (not timer_identity or IDLE_RELEASE_TIMER is not timer_identity[0]):
+                return
+            IDLE_RELEASE_TIMER = None
+
+            def release_retired_idle(expected=_tm_idle_generation):
+                global PAUSED_PIPELINE_RELEASED
+                def release_effect():
+                    global PAUSED_PIPELINE_RELEASED
+                    player = APP_INSTANCE.player if APP_INSTANCE is not None else None
+                    if player is None:
+                        return
+                    try:
+                        if player.is_playing():
+                            return
+                        player.stop()
+                        player.exclusive_lock_mode = False
+                        player.bit_perfect_mode = False
+                        player.active_rate_switch = False
+                        driver = "ALSA" if ALSA_DRIVER == "alsa_mmap" else ALSA_DRIVER
+                        player.set_output(driver, "default")
+                        PAUSED_PIPELINE_RELEASED = True
+                        logger.info("TM retired-owner DAC released after idle timeout")
+                    except Exception as exc:
+                        logger.warning("TM retired-owner DAC release failed: %s", type(exc).__name__)
+                _TM_COORDINATOR.run_if_idle_generation(expected, release_effect)
+                return False
+
+            GLib.idle_add(release_retired_idle)
+            return
+        if _tm_ticket is not None:
+            # A cancelled Timer may already be executing on another thread.
+            # Do not let an older pause clear/replace a newer release timer.
+            if (not timer_identity or IDLE_RELEASE_TIMER is not timer_identity[0]
+                    or not _TM_COORDINATOR.is_current(_tm_ticket)):
+                return
+            IDLE_RELEASE_TIMER = None
+            def release_tm():
+                global PAUSED_PIPELINE_RELEASED
+                if _TM_COORDINATOR.snapshot().get("phase") != "paused":
+                    return False
+                def release_effect():
+                    global PAUSED_PIPELINE_RELEASED
+                    if (_TM_COORDINATOR.snapshot().get("phase") != "paused"
+                            or APP_INSTANCE.player.is_playing()):
+                        return
+                    player = APP_INSTANCE.player
+                    player.stop()
+                    PAUSED_PIPELINE_RELEASED = True
+                    player.exclusive_lock_mode = False
+                    player.bit_perfect_mode = False
+                    player.active_rate_switch = False
+                    release_driver = "ALSA" if ALSA_DRIVER == "alsa_mmap" else ALSA_DRIVER
+                    player.set_output(release_driver, "default")
+                    PAUSED_PIPELINE_RELEASED = True
+                    logger.info("TM DAC released after idle timeout")
+                _TM_COORDINATOR.run_if_current(_tm_ticket, release_effect)
+                return False
+            GLib.idle_add(release_tm)
+            return
         IDLE_RELEASE_TIMER = None
         try:
             if not APP_INSTANCE.player.is_playing():
@@ -13494,6 +16263,7 @@ def _schedule_idle_release(delay_s=5):
         except Exception as e:
             logger.debug("DAC idle release failed: %s", e)
     IDLE_RELEASE_TIMER = threading.Timer(delay_s, _do_release)
+    timer_identity.append(IDLE_RELEASE_TIMER)
     IDLE_RELEASE_TIMER.daemon = True
     IDLE_RELEASE_TIMER.start()
 
@@ -13665,8 +16435,9 @@ def _disarm_queue_auto_advance(reason):
     QUEUE_AUTO_ADVANCE_DISARMED_BY_USER = True
 
 
-def _maybe_schedule_queue_overrun_advance(playback_context, position, duration):
-    global QUEUE_OVERRUN_ADVANCE_GUARD, QUEUE_OVERRUN_DIAGNOSTIC_GUARD
+def _observe_queue_overrun(playback_context, position, duration):
+    """Report queue timing anomalies without authorizing a transport effect."""
+    global QUEUE_OVERRUN_OBSERVATION_GUARD, QUEUE_OVERRUN_DIAGNOSTIC_GUARD
     try:
         playback_context = playback_context or {}
         if _radio_eos_should_ignore(playback_context):
@@ -13726,6 +16497,29 @@ def _maybe_schedule_queue_overrun_advance(playback_context, position, duration):
         queue_status_matched = bool(active_id and active_id == current_id)
         if queue_source != source:
             return
+        if queue_source == "qobuz":
+            # Queue selection precedes asynchronous Qobuz playback commit.
+            # Never treat the previous native stream's position as evidence
+            # that the newly selected recording has reached its end.
+            _overrun_ticket = _TM_COORDINATOR.current_ticket()
+            _overrun_binding = _TM_EOS_GATE.snapshot()
+            if (not isinstance(_overrun_ticket, PlaybackTicket)
+                    or _overrun_ticket.origin != Origin.NORMAL
+                    or _overrun_ticket.recording_id != current_id
+                    or not _TM_COORDINATOR.is_current(_overrun_ticket)
+                    or not _qobuz_playback_is_active()
+                    or _qobuz_active_queue_id() != current_id
+                    or _qobuz_hardware_clock_is_pending()
+                    or start_age is None
+                    or _overrun_binding is None
+                    or _overrun_binding.ticket != _overrun_ticket
+                    or _overrun_binding.player is not player):
+                return
+            try:
+                if _overrun_binding.native_epoch != player._rust.get_media_epoch():
+                    return
+            except Exception:
+                return
         near_end = position >= max(0.0, float(duration) - 0.5)
         overrun = position > float(duration) + 2.0
         age_ready = start_age is not None and start_age >= max(8.0, float(duration) - 2.0)
@@ -13773,7 +16567,7 @@ def _maybe_schedule_queue_overrun_advance(playback_context, position, duration):
                 if QUEUE_OVERRUN_DIAGNOSTIC_GUARD != diag_key:
                     QUEUE_OVERRUN_DIAGNOSTIC_GUARD = diag_key
                     logger.info(
-                        "SROVA queue overrun fallback not scheduled reason=%s source=%s index=%s title=%s current_id=%s queue_id=%s queue_title=%s position=%.1f duration=%.1f is_playing=%s repeat=%s start_age=%.1f queue_status_matched=%s armed=%s disarmed_by_user=%s",
+                        "SROVA queue timing check reason=%s source=%s index=%s title=%s current_id=%s queue_id=%s queue_title=%s position=%.1f duration=%.1f is_playing=%s repeat=%s start_age=%.1f queue_status_matched=%s armed=%s disarmed_by_user=%s",
                         skip_reason,
                         source,
                         queue_index,
@@ -13791,11 +16585,11 @@ def _maybe_schedule_queue_overrun_advance(playback_context, position, duration):
                         QUEUE_AUTO_ADVANCE_DISARMED_BY_USER,
                     )
             return
-        if QUEUE_OVERRUN_ADVANCE_GUARD == guard_key:
+        if QUEUE_OVERRUN_OBSERVATION_GUARD == guard_key:
             return
-        QUEUE_OVERRUN_ADVANCE_GUARD = guard_key
+        QUEUE_OVERRUN_OBSERVATION_GUARD = guard_key
         logger.info(
-            "SROVA queue overrun fallback advancing reason=%s source=%s index=%s position=%.1f duration=%.1f title=%s",
+            "SROVA queue timing observation awaiting native EOS reason=%s source=%s index=%s position=%.1f duration=%.1f title=%s",
             trigger_reason,
             source,
             queue_index,
@@ -13803,9 +16597,8 @@ def _maybe_schedule_queue_overrun_advance(playback_context, position, duration):
             float(duration or 0),
             title or current_id,
         )
-        GLib.idle_add(play_next_track)
     except Exception as e:
-        logger.debug("Queue overrun fallback check failed: %s", e)
+        logger.debug("Queue overrun observation failed: %s", e)
 
 
 def _set_playback_clock_position(position):
@@ -14393,6 +17186,10 @@ def _rebuild_queue_from_cache(cached_data):
 
 def _tidal_pause_payload():
     global _RADIO_SCROBBLE_CURRENT_KEY, PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+    ticket = _TM_COORDINATOR.current_ticket()
+    if ticket is not None and ticket.origin == Origin.TIME_MACHINE:
+        return {"result": "unsupported", "source": "time_machine",
+                "reason": "tm_pause_not_yet_integrated"}
     _invalidate_tidal_stream_resolution("user-pause")
     _disarm_queue_auto_advance("user-pause")
     player = APP_INSTANCE.player
@@ -14470,6 +17267,10 @@ def _tidal_pause_payload():
 
 def _tidal_resume_payload():
     global PAUSED_PIPELINE_RELEASED
+    ticket = _TM_COORDINATOR.current_ticket()
+    if ticket is not None and ticket.origin == Origin.TIME_MACHINE:
+        return {"result": "unsupported", "source": "time_machine",
+                "reason": "tm_resume_not_yet_integrated"}
     was_released = bool(PAUSED_PIPELINE_RELEASED)
     player = APP_INSTANCE.player
     playback_context = _status_playback_context(player)
@@ -14565,8 +17366,8 @@ def _tidal_resume_payload():
             if not hardware_clock_was_pending:
                 _set_playback_clock_position(resume_position)
 
-            # Only Q5 queue-origin Qobuz participates in queue fallback and
-            # source-neutral scrobbling. If initial hardware start is still
+            # Only Q5 queue-origin Qobuz participates in queue timing checks
+            # and source-neutral scrobbling. If initial hardware start is still
             # pending, its generation-bound commit owns clock/scrobble start.
             if queued_qobuz_id:
                 _arm_active_queue_auto_advance()
@@ -14812,6 +17613,9 @@ def _tidal_resume_payload():
 
 
 def _tidal_next_payload():
+    ticket = _TM_COORDINATOR.current_ticket()
+    if ticket is not None and ticket.origin == Origin.TIME_MACHINE:
+        return _tm_schedule_transport_advance(ticket, 1)
     _invalidate_tidal_stream_resolution("user-next")
     _cancel_qobuz_for_queue_transition("user-next")
     try:
@@ -14819,14 +17623,30 @@ def _tidal_next_payload():
     except AudioOutputUnavailable as e:
         return e.to_payload()
     if _is_local_album_playback_context() and not _local_playback_has_queue_position():
-        GLib.idle_add(play_next_local_track)
-        return {"result": "next", "source": "local"}
-    GLib.idle_add(play_next_track)
+        if play_next_local_track(_tm_ticket=ticket):
+            return {"result": "next", "source": "local"}
+        return {"result": "unsupported", "source": "local"}
+    if ticket is None:
+        # Explicit browser Next from a persisted, idle queue is still allowed.
+        # The EOS callback has no access to this unbound manual-only path.
+        with _QUEUE_LOCK:
+            length = len(PLAY_QUEUE)
+            candidate = QUEUE_INDEX if REPEAT_MODE == "one" else QUEUE_INDEX + 1
+            if length and REPEAT_MODE == "all" and candidate >= length:
+                candidate = 0
+            target = candidate if 0 <= candidate < length else None
+        if target is not None:
+            GLib.idle_add(lambda index=target: play_queue_index(index))
+    else:
+        GLib.idle_add(lambda expected=ticket: (play_next_track(_tm_ticket=expected), False)[1])
     return {"result": "next"}
 
 
 def _tidal_prev_payload():
     global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA
+    ticket = _TM_COORDINATOR.current_ticket()
+    if ticket is not None and ticket.origin == Origin.TIME_MACHINE:
+        return _tm_schedule_transport_advance(ticket, -1)
     _invalidate_tidal_stream_resolution("user-previous")
     _cancel_qobuz_for_queue_transition("user-previous")
     try:
@@ -14834,7 +17654,7 @@ def _tidal_prev_payload():
     except AudioOutputUnavailable as e:
         return e.to_payload()
     if _is_local_album_playback_context() and not _local_playback_has_queue_position():
-        if play_previous_local_track():
+        if play_previous_local_track(_tm_ticket=ticket):
             return {"result": "prev", "source": "local"}
         return {"result": "unsupported", "source": "local"}
     if RADIO_MODE:
@@ -14845,14 +17665,21 @@ def _tidal_prev_payload():
         _set_current_radio_artwork({})
         RADIO_MODE = False
         CURRENT_RADIO = None
-        _set_player_live_radio_mode(player, False)
+        _set_player_live_radio_mode(APP_INSTANCE.player, False)
     prev_index = max(0, QUEUE_INDEX - 1)
-    GLib.idle_add(lambda: play_queue_index(prev_index))
+    if ticket is None:
+        GLib.idle_add(lambda: play_queue_index(prev_index))
+    else:
+        _tm_schedule_normal_queue_transition(prev_index, ticket)
     return {"result": "prev", "index": prev_index}
 
 
 def _tidal_seek_payload(position):
     global PAUSED_PLAYBACK_POSITION, PAUSED_PLAYBACK_TRACK_ID
+    ticket = _TM_COORDINATOR.current_ticket()
+    if ticket is not None and ticket.origin == Origin.TIME_MACHINE:
+        return {"result": "unsupported", "source": "time_machine",
+                "reason": "tm_seek_not_yet_integrated"}
     try:
         target = float(position or 0)
     except Exception:
@@ -16463,7 +19290,33 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self.send_error(404)
             return
 
+        # V2.2 TM collection: no audio start, no automatic completion producer.
+        # Query strings are refused so requests have an unambiguous shape.
+        if self.path == "/api/time-machine/state":
+            try:
+                result = _time_machine_http_bridge().snapshot()
+            except TimeMachineError as exc:
+                logger.warning("TM state read rejected safely: %s", type(exc).__name__)
+                result = {"ok": False, "error": "tm_storage_unavailable"}
+            except Exception as exc:
+                logger.warning("TM state read failed safely: %s", type(exc).__name__)
+                result = {"ok": False, "error": "tm_state_unavailable"}
+            self._send_json(result, no_store=True)
+            return
 
+        # V2.2 TM authoritative TM-only transport status. Do not interpret a
+        # non-TM coordinator snapshot as proof of the external player's idle.
+        if self.path == "/api/time-machine/transport":
+            try:
+                result = _time_machine_transport_http_bridge().snapshot()
+            except TimeMachineError as exc:
+                logger.warning("TM transport state storage failure: %s", type(exc).__name__)
+                result = {"ok": False, "error": "tm_storage_unavailable"}
+            except Exception as exc:
+                logger.warning("TM transport state failed: %s", type(exc).__name__)
+                result = {"ok": False, "error": "tm_transport_unavailable"}
+            self._send_json(result, no_store=True)
+            return
 
         # -- Q10D manual Qobuz browser callback ------------------------
         if static_path.startswith(
@@ -16903,7 +19756,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                         time.time() - PLAYBACK_START_TIME,
                     ))
 
-            _maybe_schedule_queue_overrun_advance(
+            _observe_queue_overrun(
                 playback_context,
                 raw_position,
                 duration_for_status,
@@ -18499,24 +21352,34 @@ class ControlHandler(BaseHTTPRequestHandler):
             except AudioOutputUnavailable as e:
                 self._send_json(e.to_payload())
                 return
-            if RADIO_MODE:
-                _cancel_pending_radio_start()
-                _METADATA_REGISTRY.detach()
-                _set_radio_switching_guard()
-                CURRENT_RADIO_METADATA = {}
-                _set_current_radio_artwork({})
-                RADIO_MODE    = False
-                CURRENT_RADIO = None
-                _set_player_live_radio_mode(enabled=False)
-            with _QUEUE_LOCK:
-                if not (0 <= idx < len(PLAY_QUEUE)):
-                    self._send_json({"error": "index out of range"})
-                    return
-                QUEUE_INDEX = idx
+            def admit_jump():
+                global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA
+                with _QUEUE_LOCK:
+                    if not (0 <= idx < len(PLAY_QUEUE)):
+                        return {}
+                    ticket = _admit_manual_queue_selection_locked(idx)
+                if RADIO_MODE:
+                    _cancel_pending_radio_start()
+                    _METADATA_REGISTRY.detach()
+                    _set_radio_switching_guard()
+                    CURRENT_RADIO_METADATA = {}
+                    _set_current_radio_artwork({})
+                    RADIO_MODE    = False
+                    CURRENT_RADIO = None
+                    _set_player_live_radio_mode(enabled=False)
+                _invalidate_tidal_stream_resolution("queue-jump")
+                _cancel_qobuz_for_queue_transition("queue-jump")
+                return {"ticket": ticket}
+
+            outcome = _TM_COORDINATOR.apply_normal_collection_action(
+                admit_jump, stop_transport=lambda: None,
+            )
+            ticket = outcome.get("ticket")
+            if ticket is None:
+                self._send_json({"error": "index out of range"})
+                return
             save_queue()
-            _invalidate_tidal_stream_resolution("queue-jump")
-            _cancel_qobuz_for_queue_transition("queue-jump")
-            GLib.idle_add(lambda: play_queue_index(idx))
+            GLib.idle_add(lambda: play_queue_index(idx, _tm_ticket=ticket))
             self._send_json({"result": "ok"})
             return
 
@@ -18527,18 +21390,28 @@ class ControlHandler(BaseHTTPRequestHandler):
             except ValueError:
                 self.send_error(400)
                 return
-            removed_current = False
-            with _QUEUE_LOCK:
-                _queue_ensure_canonical_locked()
-                if 0 <= idx < len(PLAY_QUEUE):
-                    removed_current = _queue_remove_active_index_locked(idx)
-            if removed_current:
-                _finalize_end_of_queue_playback("Current queue item removed")
+            # The inactive NORMAL collection must not stop TM/other transport.
+            # Run identity-sensitive removal and stop arbitration under the
+            # same coordinator lock (coordinator -> _QUEUE_LOCK ordering).
+            def _normal_remove_mutation():
+                removed_current = False
+                with _QUEUE_LOCK:
+                    _queue_ensure_canonical_locked()
+                    if 0 <= idx < len(PLAY_QUEUE):
+                        removed_current = _queue_remove_active_index_locked(idx)
+                return {"removed_current": removed_current}
+
+            outcome = _TM_COORDINATOR.apply_normal_collection_action(
+                _normal_remove_mutation,
+                stop_transport=lambda: _finalize_end_of_queue_playback(
+                    "Current queue item removed"
+                ),
+            )
             save_queue()
             self._send_json({
                 "result": "ok",
                 "queue_length": len(PLAY_QUEUE),
-                "stopped": removed_current,
+                "stopped": outcome["stopped"],
             })
             return
 
@@ -18552,22 +21425,57 @@ class ControlHandler(BaseHTTPRequestHandler):
             self._send_json({"result": "ok", "queue_length": len(PLAY_QUEUE)})
             return
 
-        # -- Queue: clear all and stop -------------------------------------
+        # -- Queue: clear all; stop only if NORMAL owns the transport ------
         if self.path == "/tidal/queue/clear":
-            _invalidate_tidal_stream_resolution("queue-clear")
-            _invalidate_qobuz_playback("queue-clear")
-            _disarm_queue_auto_advance("queue-clear")
-            try:
-                APP_INSTANCE.player.stop()
-                _schedule_idle_release(1)
-            except Exception:
-                pass
-            _reset_idle_playback_context()
-            with _QUEUE_LOCK:
-                PLAY_QUEUE.clear()
-                ORIGINAL_QUEUE.clear()
-                PLAY_QUEUE_META_CACHE.clear()
-                QUEUE_INDEX = 0
+            def _normal_clear_stop():
+                # Exact V2.1 transport cleanup, protected by origin arbitration.
+                _invalidate_tidal_stream_resolution("queue-clear")
+                _invalidate_qobuz_playback("queue-clear")
+                _disarm_queue_auto_advance("queue-clear")
+                try:
+                    APP_INSTANCE.player.stop()
+                    _schedule_idle_release(1)
+                except Exception:
+                    pass
+                _reset_idle_playback_context()
+
+            def _normal_clear_direct_local_owner(ticket):
+                # Direct My Music album/track playback can populate the
+                # normal queue while retaining Origin.DIRECT.
+                # Require matching live Local context and queue membership.
+                if ticket.origin != Origin.DIRECT:
+                    return False
+                direct_id = str(ticket.recording_id or "")
+                if not direct_id.startswith("local:"):
+                    return False
+                if not _is_local_playback_context():
+                    return False
+                context_id = str(
+                    LOCAL_PLAYBACK_CONTEXT.get("track_id") or ""
+                )
+                if context_id != direct_id:
+                    return False
+                with _QUEUE_LOCK:
+                    return any(
+                        str(item) == direct_id
+                        for item in PLAY_QUEUE
+                    )
+
+            def _normal_clear_mutation():
+                global QUEUE_INDEX
+                with _QUEUE_LOCK:
+                    PLAY_QUEUE.clear()
+                    ORIGINAL_QUEUE.clear()
+                    PLAY_QUEUE_META_CACHE.clear()
+                    QUEUE_INDEX = 0
+                return {"removed_current": True}
+
+            _TM_COORDINATOR.apply_normal_collection_action(
+                _normal_clear_mutation,
+                stop_transport=_normal_clear_stop,
+                stop_before_mutation=True,
+                stop_direct_local_if=_normal_clear_direct_local_owner,
+            )
             save_queue()
             self._send_json({"result": "ok"})
             return
@@ -18645,8 +21553,6 @@ class ControlHandler(BaseHTTPRequestHandler):
 
         if self.path.startswith("/tidal/play/"):
             track_id = str(self.path.split("/")[-1])
-            _invalidate_tidal_stream_resolution("direct-tidal-selection")
-            _invalidate_qobuz_playback("direct-tidal-selection")
             if not _online_state_payload(force=True).get("online"):
                 self._send_json(_offline_online_source_payload(), no_store=True)
                 return
@@ -18655,26 +21561,40 @@ class ControlHandler(BaseHTTPRequestHandler):
             except AudioOutputUnavailable as e:
                 self._send_json(e.to_payload())
                 return
-            if RADIO_MODE:
-                _cancel_pending_radio_start()
-                _METADATA_REGISTRY.detach()
-                _set_radio_switching_guard()
-                CURRENT_RADIO_METADATA = {}
-                _set_current_radio_artwork({})
-                RADIO_MODE    = False
-                CURRENT_RADIO = None
-                _set_player_live_radio_mode(enabled=False)
-            with _QUEUE_LOCK:
-                _queue_ensure_canonical_locked()
-                if track_id in PLAY_QUEUE:
-                    index = PLAY_QUEUE.index(track_id)
-                else:
-                    PLAY_QUEUE.clear()
-                    ORIGINAL_QUEUE.clear()
-                    PLAY_QUEUE.append(track_id)
-                    ORIGINAL_QUEUE.append(track_id)
-                    index = 0
-            GLib.idle_add(lambda: play_queue_index(index))
+            if not track_id:
+                self._send_json({"error": "missing track identity"})
+                return
+
+            def admit_direct():
+                global RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA
+                with _QUEUE_LOCK:
+                    _queue_ensure_canonical_locked()
+                    if track_id in PLAY_QUEUE:
+                        index = PLAY_QUEUE.index(track_id)
+                    else:
+                        PLAY_QUEUE.clear()
+                        ORIGINAL_QUEUE.clear()
+                        PLAY_QUEUE.append(track_id)
+                        ORIGINAL_QUEUE.append(track_id)
+                        index = 0
+                    ticket = _admit_manual_queue_selection_locked(index)
+                if RADIO_MODE:
+                    _cancel_pending_radio_start()
+                    _METADATA_REGISTRY.detach()
+                    _set_radio_switching_guard()
+                    CURRENT_RADIO_METADATA = {}
+                    _set_current_radio_artwork({})
+                    RADIO_MODE    = False
+                    CURRENT_RADIO = None
+                    _set_player_live_radio_mode(enabled=False)
+                _invalidate_tidal_stream_resolution("direct-tidal-selection")
+                _invalidate_qobuz_playback("direct-tidal-selection")
+                return {"ticket": ticket, "index": index}
+
+            action = _TM_COORDINATOR.apply_normal_collection_action(
+                admit_direct, stop_transport=lambda: None,
+            )
+            GLib.idle_add(lambda: play_queue_index(action["index"], _tm_ticket=action["ticket"]))
             self._send_json({"result": "playing", "track": track_id})
             return
 
@@ -18772,9 +21692,10 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/tidal/repeat":
-            if   REPEAT_MODE == "off": REPEAT_MODE = "all"
-            elif REPEAT_MODE == "all": REPEAT_MODE = "one"
-            else:                      REPEAT_MODE = "off"
+            with _QUEUE_LOCK:
+                if   REPEAT_MODE == "off": REPEAT_MODE = "all"
+                elif REPEAT_MODE == "all": REPEAT_MODE = "one"
+                else:                      REPEAT_MODE = "off"
             logger.info("Repeat mode: %s", REPEAT_MODE)
             save_queue()
             self._send_json({"repeat": REPEAT_MODE})
@@ -18785,20 +21706,29 @@ class ControlHandler(BaseHTTPRequestHandler):
                 shuffle_active_playback = bool(APP_INSTANCE.player.is_playing())
             except Exception:
                 shuffle_active_playback = False
-            with _QUEUE_LOCK:
-                identity = _queue_current_identity_locked()
-                SHUFFLE_ON = not SHUFFLE_ON
-                logger.info("Shuffle: %s", SHUFFLE_ON)
-                if SHUFFLE_ON:
-                    if shuffle_active_playback:
-                        _queue_shuffle_future_after_current_locked(identity)
-                    else:
-                        _queue_shuffle_from_canonical_locked(identity)
-                else:
-                    _queue_restore_canonical_locked(
-                        identity,
-                        keep_current_boundary=shuffle_active_playback,
+            def shuffle():
+                global SHUFFLE_ON
+                selection = _TM_COORDINATOR.current_ticket()
+                resolving = _TM_COORDINATOR.snapshot()["phase"] == "resolving"
+                with _QUEUE_LOCK:
+                    identity = _queue_current_identity_locked()
+                    preserve = shuffle_active_playback or (
+                        resolving and selection is not None and selection == _QUEUE_EOS_SELECTION
+                        and identity is not None and identity[0] == selection.recording_id
                     )
+                    SHUFFLE_ON = not SHUFFLE_ON
+                    logger.info("Shuffle: %s", SHUFFLE_ON)
+                    if SHUFFLE_ON:
+                        if preserve:
+                            _queue_shuffle_future_after_current_locked(identity)
+                        else:
+                            _queue_shuffle_from_canonical_locked(identity)
+                    else:
+                        _queue_restore_canonical_locked(identity, keep_current_boundary=preserve)
+
+                return {}
+
+            _TM_COORDINATOR.apply_normal_collection_action(shuffle, stop_transport=lambda: None)
             save_queue()
             self._send_json({
                 "shuffle": SHUFFLE_ON,
@@ -19148,6 +22078,65 @@ class ControlHandler(BaseHTTPRequestHandler):
         global APP_INSTANCE, PLAY_QUEUE, QUEUE_INDEX, ORIGINAL_QUEUE, PLAY_QUEUE_PENDING_AFTER_CONTEXT
         global SHUFFLE_ON, PLAY_QUEUE_META_CACHE, RADIO_MODE, CURRENT_RADIO, CURRENT_RADIO_METADATA
 
+        # Public TM transport: strict JSON, explicit playback-generation
+        # precondition, never audio/provider execution on the HTTP thread.
+        if self.path == "/api/time-machine/transport":
+            media_type = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                length = 0
+            if media_type != "application/json" or not 0 < length <= 4096:
+                self._send_json({"ok": False, "error": "invalid_request"}, no_store=True)
+                return
+            try:
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise TimeMachineRequestError("invalid_request")
+                body = json.loads(raw.decode("utf-8"))
+                result = _time_machine_transport_http_bridge().action(body)
+            except (TimeMachineRequestError, ValueError, TypeError) as exc:
+                logger.info("TM transport rejected: %s", type(exc).__name__)
+                result = {"ok": False, "error": "invalid_tm_transport"}
+            except TimeMachineError as exc:
+                logger.warning("TM transport storage failure: %s", type(exc).__name__)
+                result = {"ok": False, "error": "tm_storage_unavailable"}
+            except Exception as exc:
+                logger.warning("TM transport failed safely: %s", type(exc).__name__)
+                result = {"ok": False, "error": "tm_transport_failed"}
+            self._send_json(result, no_store=True)
+            return
+
+        # TM collection action: bounded explicit JSON, no overlapping provider
+        # or normal-queue request body parsing. Never accepts verified-EOS
+        # claims, audio URLs or playback starts from HTTP clients.
+        if self.path == "/api/time-machine/action":
+            media_type = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                length = 0
+            if media_type != "application/json" or not 0 < length <= 16384:
+                self._send_json({"ok": False, "error": "invalid_request"}, no_store=True)
+                return
+            try:
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise TimeMachineRequestError("invalid_request")
+                request = json.loads(raw.decode("utf-8"))
+                result = _time_machine_http_bridge().action(request)
+            except (TimeMachineRequestError, ValueError, TypeError) as exc:
+                logger.info("TM action rejected: %s", type(exc).__name__)
+                result = {"ok": False, "error": "invalid_tm_action"}
+            except TimeMachineError as exc:
+                logger.warning("TM action storage failure: %s", type(exc).__name__)
+                result = {"ok": False, "error": "tm_storage_unavailable"}
+            except Exception as exc:
+                logger.warning("TM action failed safely: %s", type(exc).__name__)
+                result = {"ok": False, "error": "tm_action_failed"}
+            self._send_json(result, no_store=True)
+            return
+
         # -- Managed Spotify artifact install/update ----------------------
         spotify_artifact_update_path = urlparse(self.path).path
         if spotify_artifact_update_path == "/api/spotify/artifact/update":
@@ -19406,29 +22395,38 @@ class ControlHandler(BaseHTTPRequestHandler):
                 _st.get("name", ""),
                 _st.get("url", ""),
             )
-            with _QUEUE_LOCK:
-                PLAY_QUEUE.clear()
-                ORIGINAL_QUEUE.clear()
-                PLAY_QUEUE_META_CACHE.clear()
-                QUEUE_INDEX = 0
-                radio_payload = _radio_queue_payload_from_station(_st)
-                radio_tid = str(radio_payload.get("id") or "").strip()
-                if radio_tid:
-                    PLAY_QUEUE.append(radio_tid)
-                    ORIGINAL_QUEUE.append(radio_tid)
-                    PLAY_QUEUE_META_CACHE[radio_tid] = radio_payload
-            save_queue()
-            self._send_json(_request_radio_station_start(_st, reason="radio playback"))
+            def publish_radio_queue():
+                global QUEUE_INDEX
+                with _QUEUE_LOCK:
+                    PLAY_QUEUE.clear()
+                    ORIGINAL_QUEUE.clear()
+                    PLAY_QUEUE_META_CACHE.clear()
+                    QUEUE_INDEX = 0
+                    radio_payload = _radio_queue_payload_from_station(_st)
+                    radio_tid = str(radio_payload.get("id") or "").strip()
+                    if radio_tid:
+                        PLAY_QUEUE.append(radio_tid)
+                        ORIGINAL_QUEUE.append(radio_tid)
+                        PLAY_QUEUE_META_CACHE[radio_tid] = radio_payload
+
+            result = _request_radio_station_start(
+                _st, reason="radio playback", _publish_selection=publish_radio_queue,
+            )
+            if result.get("ok") and not result.get("duplicate"):
+                save_queue()
+            self._send_json(result)
             return
 
         if self.path == "/api/radio/stop":
-            _invalidate_tidal_stream_resolution("radio-stop")
-            GLib.idle_add(lambda: (stop_radio(), False)[1])
+            # A stop for inactive Radio must never invalidate another source's
+            # pending TIDAL/Time Machine request.
+            _radio_stop_ticket = _TM_COORDINATOR.current_ticket()
+            GLib.idle_add(lambda ticket=_radio_stop_ticket: (stop_radio(_tm_ticket=ticket), False)[1])
             self._send_json({"ok": True})
             return
 
         if self.path == "/api/radio/standby":
-            _invalidate_tidal_stream_resolution("radio-standby")
+            # Standby validates Radio ownership atomically inside the handler.
             self._send_json(_radio_standby_payload())
             return
 
@@ -20088,9 +23086,18 @@ class ControlHandler(BaseHTTPRequestHandler):
                 real_path = _validate_local_test_file(payload.get("path"))
                 file_uri = _local_test_file_uri(real_path)
                 _require_audio_output_for_playback("local test playback")
-                _invalidate_tidal_stream_resolution("local-test-playback")
-                _invalidate_qobuz_playback("local-test-playback")
-                GLib.idle_add(lambda: play_local_test_file(real_path, file_uri))
+                local_id = str(_local_test_metadata(real_path).get("track_id") or "")
+                if not local_id:
+                    raise ValueError("missing_local_identity")
+                local_ticket = _TM_COORDINATOR.begin_other(Origin.DIRECT, local_id)
+                def _schedule_test_local():
+                    _invalidate_tidal_stream_resolution("local-test-playback")
+                    _invalidate_qobuz_playback("local-test-playback")
+                    GLib.idle_add(lambda ticket=local_ticket: play_local_test_file(
+                        real_path, file_uri, _tm_ticket=ticket
+                    ))
+                if not _TM_COORDINATOR.run_if_current(local_ticket, _schedule_test_local):
+                    raise ValueError("superseded_playback")
                 self._send_json({
                     "ok": True,
                     "source": "local",
@@ -20149,44 +23156,54 @@ class ControlHandler(BaseHTTPRequestHandler):
                     target_payload_id = str(target_payload.get("id") or "").strip()
                     if _queue_item_source(target_payload_id, target_payload) == "qobuz":
                         qobuz_replace_target = target_payload_id
-            qobuz_replace_request = _prepare_qobuz_replacement_pending(
-                qobuz_replace_target,
-                "queue-replace",
-            )
-
-            _invalidate_tidal_stream_resolution("queue-replace")
-            if qobuz_replace_request is None:
-                _invalidate_qobuz_playback("queue-replace")
-            else:
-                _invalidate_qobuz_playback(
+            def admit_replacement():
+                global QUEUE_INDEX
+                with _QUEUE_LOCK:
+                    PLAY_QUEUE.clear()
+                    ORIGINAL_QUEUE.clear()
+                    PLAY_QUEUE_META_CACHE.clear()
+                    for t in tracks:
+                        tid = str(t.get("id", "")).strip()
+                        if tid:
+                            PLAY_QUEUE.append(tid)
+                            PLAY_QUEUE_META_CACHE[tid] = t
+                    ORIGINAL_QUEUE.extend(PLAY_QUEUE)
+                    if PLAY_QUEUE:
+                        _queue_prune_after_first_radio_locked("replace")
+                        QUEUE_INDEX = max(0, min(start_idx, len(PLAY_QUEUE) - 1))
+                        if SHUFFLE_ON:
+                            _queue_shuffle_future_after_current_locked(_queue_current_identity_locked())
+                            _queue_prune_after_first_radio_locked("replace-shuffle")
+                    else:
+                        QUEUE_INDEX = 0
+                    ticket = (_admit_manual_queue_selection_locked(QUEUE_INDEX)
+                              if PLAY_QUEUE else None)
+                    idx = QUEUE_INDEX
+                qobuz_replace_request = _prepare_qobuz_replacement_pending(
+                    qobuz_replace_target,
                     "queue-replace",
-                    preserve_replacement=qobuz_replace_request is not None,
                 )
-            with _QUEUE_LOCK:
-                PLAY_QUEUE.clear()
-                ORIGINAL_QUEUE.clear()
-                PLAY_QUEUE_META_CACHE.clear()
-                for t in tracks:
-                    tid = str(t.get("id", "")).strip()
-                    if tid:
-                        PLAY_QUEUE.append(tid)
-                        PLAY_QUEUE_META_CACHE[tid] = t
-                ORIGINAL_QUEUE.extend(PLAY_QUEUE)
-                if PLAY_QUEUE:
-                    _queue_prune_after_first_radio_locked("replace")
-                    QUEUE_INDEX = max(0, min(start_idx, len(PLAY_QUEUE) - 1))
-                    if SHUFFLE_ON:
-                        _queue_shuffle_future_after_current_locked(_queue_current_identity_locked())
-                        _queue_prune_after_first_radio_locked("replace-shuffle")
+
+                _invalidate_tidal_stream_resolution("queue-replace")
+                if qobuz_replace_request is None:
+                    _invalidate_qobuz_playback("queue-replace")
                 else:
-                    QUEUE_INDEX = 0
+                    _invalidate_qobuz_playback(
+                        "queue-replace",
+                        preserve_replacement=qobuz_replace_request is not None,
+                    )
+                return {"ticket": ticket, "index": idx, "removed_current": ticket is None}
+
+            action = _TM_COORDINATOR.apply_normal_collection_action(
+                admit_replacement, stop_transport=lambda: None,
+            )
             if ctx_type:
                 CURRENT_CONTEXT["context_type"]  = ctx_type
                 CURRENT_CONTEXT["context_id"]    = ctx_id or None
                 CURRENT_CONTEXT["context_title"] = ctx_title or None
             save_queue()
-            idx = QUEUE_INDEX
-            GLib.idle_add(lambda: play_queue_index(idx))
+            if action["ticket"] is not None:
+                GLib.idle_add(lambda: play_queue_index(action["index"], _tm_ticket=action["ticket"]))
             self._send_json({"result": "ok", "queue_length": len(PLAY_QUEUE)})
             return
 

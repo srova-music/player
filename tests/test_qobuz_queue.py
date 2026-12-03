@@ -1,4 +1,5 @@
 import ast
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,6 +7,11 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = ROOT / "src" / "main_headless.py"
+sys.path.insert(0, str(ROOT / "src"))
+
+from time_machine_coordinator import Origin, PlaybackCoordinator, PlaybackTicket
+from time_machine_eos import NativeEOSGate
+from test_time_machine_rust_eos_provenance import expose_receipt
 
 
 class _Logger:
@@ -118,9 +124,12 @@ def test_q5_status_uses_authoritative_queue_provider_identity():
         },
     }
 
+    coordinator = PlaybackCoordinator()
     ns = _load_functions(
-        ["_queue_item_source", "_status_playback_context"],
+        ["_queue_item_source", "_status_playback_context", "_tm_authoritative_status_context"],
         {
+            "_TM_COORDINATOR": coordinator,
+            "Origin": Origin,
             "_queue_current_snapshot": (
                 lambda: (state["track_id"], state["meta"])
             ),
@@ -139,7 +148,10 @@ def test_q5_status_uses_authoritative_queue_provider_identity():
         },
     )
 
+    ticket = coordinator.begin_normal(state["track_id"])
+    assert coordinator.set_paused_if_current(ticket, True)
     status = ns["_status_playback_context"](Player())
+    assert status["current_track_valid"] is True
     assert status["source"] == "qobuz"
     assert status["current_track_id"] == "qobuz:202"
 
@@ -156,7 +168,10 @@ def test_q5_status_uses_authoritative_queue_provider_identity():
         "title": "Historical TIDAL",
     }
 
+    ticket = coordinator.begin_normal(state["track_id"])
+    assert coordinator.set_paused_if_current(ticket, True)
     status = ns["_status_playback_context"](Player())
+    assert status["current_track_valid"] is True
     assert status["source"] == "tidal"
     assert status["current_track_id"] == "101"
 
@@ -283,8 +298,14 @@ def test_q5_qobuz_stale_completion_rejects_index_or_identity_change():
 
 def test_q5_next_walks_tidal_qobuz_tidal_qobuz_shared_indices():
     played = []
+    coordinator = PlaybackCoordinator()
+    initial_ticket = coordinator.begin_normal("101")
 
     base = {
+        "_TM_COORDINATOR": coordinator,
+        "Origin": Origin,
+        "PlaybackTicket": PlaybackTicket,
+        "_QUEUE_LOCK": threading.Lock(),
         "QUEUE_INDEX": 0,
         "REPEAT_MODE": "off",
         "PLAY_QUEUE_PENDING_AFTER_CONTEXT": False,
@@ -304,84 +325,99 @@ def test_q5_next_walks_tidal_qobuz_tidal_qobuz_shared_indices():
         "_finalize_end_of_queue_playback": lambda reason: False,
         "_autofill_queue": lambda: None,
         "threading": threading,
-        "play_queue_index": lambda index: played.append(index),
+        "play_queue_index": lambda index, *, _tm_ticket: played.append((index, _tm_ticket)),
     }
 
     # Mutate the exact globals dictionary used by the dynamically-loaded
     # function. Updating a separate outer dict would not affect
     # play_next_track.__globals__.
     ns = _load_functions(
-        ["_queue_item_source", "play_next_track"],
+        ["_queue_item_source", "play_next_track", "_tm_schedule_normal_queue_transition"],
         base,
     )
 
     assert ns["play_next_track"].__globals__ is ns
 
-    ns["QUEUE_INDEX"] = 0
-    ns["play_next_track"]()
-    assert played[-1] == 1
+    previous = initial_ticket
+    for current, expected_id in enumerate(("qobuz:202", "303", "qobuz:404")):
+        ns["QUEUE_INDEX"] = current
+        ns["play_next_track"]()
+        assert len(played) == current + 1
+        index, ticket = played[-1]
+        assert index == current + 1
+        assert ticket is coordinator.current_ticket()
+        assert ticket.origin is Origin.NORMAL
+        assert ticket.recording_id == expected_id
+        assert ticket.generation == previous.generation + 1
+        previous = ticket
 
-    ns["QUEUE_INDEX"] = 1
-    ns["play_next_track"]()
-    assert played[-1] == 2
 
-    ns["QUEUE_INDEX"] = 2
-    ns["play_next_track"]()
-    assert played[-1] == 3
 
+def _run_qobuz_eos(queue_id, *, observed_epoch=42, superseded=False):
+    from test_time_machine_eos_binding import FakePlayer
+
+    events = []
+    player = FakePlayer(42)
+    player._on_eos_callback = lambda: events.append(("original",))
+    stop = player.stop
+
+    def record_stop(*, _from_eos=False):
+        stop()
+        events.append(("stop",))
+        return True if _from_eos else None
+
+    player.stop = record_stop
+    coordinator = PlaybackCoordinator()
+    if queue_id:
+        ticket = coordinator.begin_normal(queue_id)
+    else:
+        ticket = coordinator.begin_other(Origin.DIRECT, "qobuz:202")
+    gate = NativeEOSGate(coordinator)
+    assert coordinator.commit_if_current(ticket, lambda: gate.bind(player, ticket))
+    ns = _load_functions(
+        ["install_eos_hook"],
+        {
+            "APP_INSTANCE": SimpleNamespace(player=player),
+            "Origin": Origin,
+            "_TM_COORDINATOR": coordinator,
+            "_TM_EOS_GATE": gate,
+            "_radio_eos_should_ignore": lambda: False,
+            "_qobuz_playback_is_active": lambda: True,
+            "_qobuz_active_queue_id": lambda: queue_id,
+            "_QUEUE_LOCK": threading.Lock(),
+            "_QOBUZ_PLAYBACK_BRIDGE_LOCK": threading.RLock(),
+            "QUEUE_INDEX": 0, "REPEAT_MODE": "off", "PLAY_QUEUE": [queue_id],
+            "PLAY_QUEUE_META_CACHE": {},
+            "_prepare_qobuz_replacement_pending": lambda target, reason, *, admit: (admit(), None),
+            "_invalidate_qobuz_playback": lambda reason: events.append(("invalidate", reason)),
+            "_reset_idle_playback_context": lambda: events.append(("reset_idle",)),
+            "_schedule_idle_release": lambda seconds, *, _tm_idle_generation: events.append(("release", seconds)),
+            "play_next_track": lambda *, _tm_ticket, _eos: events.append(("advance", _tm_ticket)),
+            "logger": _Logger(),
+        },
+    )
+    ns["install_eos_hook"]()
+    if superseded:
+        coordinator.begin_normal("new-owner")
+    expose_receipt(player, observed_epoch)
+    player._on_eos_callback()
+    return ticket, coordinator, events
 
 
 def test_q5_queued_qobuz_eos_advances_but_direct_proof_does_not():
-    class Player:
-        def __init__(self):
-            self.original_calls = 0
-            self.stop_calls = 0
-            self._on_eos_callback = self._original
+    queued, coordinator, events = _run_qobuz_eos("qobuz:202")
+    assert events == [
+        ("original",), ("stop",), ("invalidate", "qobuz-queue-eos"), ("advance", queued),
+    ]
+    assert events[-1][1] is queued
+    assert coordinator.current_ticket() is queued
 
-        def _original(self, *args, **kwargs):
-            self.original_calls += 1
-
-        def stop(self):
-            self.stop_calls += 1
-
-    def run(queue_id):
-        player = Player()
-        advanced = []
-        invalidated = []
-
-        ns = _load_functions(
-            ["install_eos_hook"],
-            {
-                "APP_INSTANCE": SimpleNamespace(player=player),
-                "_radio_eos_should_ignore": lambda: False,
-                "_qobuz_playback_is_active": lambda: True,
-                "_qobuz_active_queue_id": lambda: queue_id,
-                "_invalidate_qobuz_playback": (
-                    lambda reason: invalidated.append(reason)
-                ),
-                "play_next_track": lambda: advanced.append(True),
-                "logger": _Logger(),
-            },
-        )
-
-        ns["install_eos_hook"]()
-        player._on_eos_callback()
-
-        return player, advanced, invalidated
-
-    queued_player, queued_advanced, queued_invalidated = run(
-        "qobuz:202"
-    )
-    assert queued_player.original_calls == 1
-    assert queued_player.stop_calls == 1
-    assert queued_advanced == [True]
-    assert queued_invalidated == ["qobuz-queue-eos"]
-
-    direct_player, direct_advanced, direct_invalidated = run("")
-    assert direct_player.original_calls == 1
-    assert direct_player.stop_calls == 1
-    assert direct_advanced == []
-    assert direct_invalidated == []
+    direct, coordinator, events = _run_qobuz_eos("")
+    assert events == [
+        ("stop",), ("invalidate", "qobuz-direct-eos"), ("reset_idle",), ("release", 1),
+    ]
+    assert coordinator.current_ticket() is None
+    assert coordinator.snapshot()["playback_generation"] == direct.generation + 1
 
 
 def test_q5_qobuz_seed_is_rejected_when_effective_provider_is_tidal():
@@ -494,12 +530,17 @@ def test_q5_qobuz_resume_is_provider_aware():
     direct_reloads = []
     direct_arms = []
     direct_scrobbles = []
+    direct_coordinator = PlaybackCoordinator()
+    direct_ticket = direct_coordinator.begin_other(Origin.DIRECT, "qobuz:202")
+    assert direct_coordinator.set_paused_if_current(direct_ticket, True)
 
     direct_ns = _load_functions(
         ["_tidal_resume_payload"],
         {
             "PAUSED_PIPELINE_RELEASED": True,
             "APP_INSTANCE": SimpleNamespace(player=direct_player),
+            "_TM_COORDINATOR": direct_coordinator,
+            "Origin": Origin,
             "_status_playback_context": lambda player: {
                 "current_track_valid": True,
                 "source": "qobuz",
@@ -552,12 +593,17 @@ def test_q5_qobuz_resume_is_provider_aware():
     # ---------------------------------------------------------------
     queued_player = Player()
     queued_reloads = []
+    queued_coordinator = PlaybackCoordinator()
+    queued_ticket = queued_coordinator.begin_normal("qobuz:202")
+    assert queued_coordinator.set_paused_if_current(queued_ticket, True)
 
     queued_ns = _load_functions(
         ["_tidal_resume_payload"],
         {
             "PAUSED_PIPELINE_RELEASED": True,
             "APP_INSTANCE": SimpleNamespace(player=queued_player),
+            "_TM_COORDINATOR": queued_coordinator,
+            "Origin": Origin,
             "_status_playback_context": lambda player: {
                 "current_track_valid": True,
                 "source": "qobuz",
@@ -652,7 +698,7 @@ def test_q5_shuffle_seek_and_overrun_are_provider_aware():
     )
     assert (
         '("local", "tidal", "qobuz")'
-        in _function_source("_maybe_schedule_queue_overrun_advance")
+        in _function_source("_observe_queue_overrun")
     )
     seek = _function_source("_tidal_seek_payload")
     assert 'source in ("local", "tidal", "qobuz")' in seek

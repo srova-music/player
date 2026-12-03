@@ -748,7 +748,6 @@ var tidalInfinitePlayLastRefillKey = "";
 
 /* Q9D — saved provider preferences used only by Settings presentation.
    Runtime fallback remains backend-owned by Q9B/Q9C effective-provider helpers. */
-var q9dInfinitePlayProvider = "tidal";
 var q9dAutoMixProvider = "tidal";
 var q10cPlaylistMaintenanceProvider = "tidal";
 var q9dProviderSaveInFlight = {
@@ -1969,6 +1968,9 @@ function openNowPlaying() {
     if (albumView.style.display !== "none")         { nowPlayingFromView = "album"; }
     else if (searchView.style.display !== "none")   { nowPlayingFromView = "search"; }
     else if (playlistsView && playlistsView.style.display !== "none") { nowPlayingFromView = "playlists"; }
+    else if (document.getElementById("tlrView") && document.getElementById("tlrView").style.display !== "none") {
+        nowPlayingFromView = "tlr";
+    }
     else if (queueView && queueView.style.display !== "none") { nowPlayingFromView = "queue"; }
     else                                            { nowPlayingFromView = "home"; }
     var meta = (currentPlayingId && trackMap[currentPlayingId]) || {};
@@ -5071,15 +5073,19 @@ function renderAboutReleaseHighlights(container, payload, installed) {
         payload.display_version === displayVersion &&
         packageVersion &&
         displayVersion &&
-        typeof payload.release_date === "string" &&
-        /^\d{4}-\d{2}-\d{2}$/.test(payload.release_date) &&
+        (
+            (payload.release_date === null &&
+                packageVersion === "2.2-1") ||
+            (typeof payload.release_date === "string" &&
+                /^\d{4}-\d{2}-\d{2}$/.test(payload.release_date))
+        ) &&
         Array.isArray(payload.highlights) &&
         payload.highlights.length >= 1 &&
-        payload.highlights.length <= 8 &&
+        payload.highlights.length <= 10 &&
         payload.highlights.every(function(item) {
             return typeof item === "string" &&
                 item.length > 0 &&
-                item.length <= 180 &&
+                item.length <= 220 &&
                 item.trim() === item;
         })
     );
@@ -9530,7 +9536,7 @@ function q9dProviderSavedValue(featureKey) {
         return q10cPlaylistMaintenanceProvider;
     }
 
-    return q9dInfinitePlayProvider;
+    return null;
 }
 
 function setQ9dProviderSavedValue(featureKey, provider) {
@@ -9541,7 +9547,7 @@ function setQ9dProviderSavedValue(featureKey, provider) {
     } else if (featureKey === "playlist_maintenance") {
         q10cPlaylistMaintenanceProvider = provider;
     } else {
-        q9dInfinitePlayProvider = provider;
+        return null;
     }
 
     return provider;
@@ -9556,7 +9562,7 @@ function q9dProviderSettingsEndpoint(featureKey) {
         return "/api/settings/playlist-maintenance";
     }
 
-    return "/api/settings/infinite-play";
+    return null;
 }
 
 function syncQ9dProviderSelectors() {
@@ -9580,21 +9586,11 @@ function syncQ9dProviderSelectors() {
             var saveInFlight =
                 !!q9dProviderSaveInFlight[featureKey];
 
-            var playbackLocked = (
-                featureKey === "infinite_play" &&
-                playing
-            );
-
             row.hidden = !dualProvider;
-
-            row.classList.toggle(
-                "q9dProviderSelectorPlaybackLocked",
-                playbackLocked
-            );
 
             row.setAttribute(
                 "aria-disabled",
-                playbackLocked ? "true" : "false"
+                saveInFlight ? "true" : "false"
             );
 
             row.querySelectorAll(
@@ -9627,8 +9623,7 @@ function syncQ9dProviderSelectors() {
                 btn.setAttribute(
                     "aria-disabled",
                     (
-                        btn.disabled ||
-                        playbackLocked
+                        btn.disabled
                     )
                         ? "true"
                         : "false"
@@ -9696,8 +9691,7 @@ function syncQ9dProviderSelectors() {
                 toggle.setAttribute(
                     "aria-disabled",
                     (
-                        toggle.disabled ||
-                        playbackLocked
+                        toggle.disabled
                     )
                         ? "true"
                         : "false"
@@ -9707,6 +9701,10 @@ function syncQ9dProviderSelectors() {
 }
 
 function saveQ9dProviderPreference(featureKey, provider) {
+    if (featureKey !== "automix" &&
+        featureKey !== "playlist_maintenance") {
+        return;
+    }
     if (!q9dProviderSelectorsVisible()) { return; }
 
     provider = normalizeQ9dProvider(provider);
@@ -9718,18 +9716,6 @@ function saveQ9dProviderPreference(featureKey, provider) {
 
     if (provider === previous) {
         syncQ9dProviderSelectors();
-        return;
-    }
-
-    if (
-        featureKey === "infinite_play" &&
-        playing
-    ) {
-        syncQ9dProviderSelectors();
-        showQueueActionToast(
-            "Pause playback to change Infinite Play provider.",
-            true
-        );
         return;
     }
 
@@ -10088,11 +10074,6 @@ function buildInfinitePlaySection(st) {
     tidalInfinitePlayEnabled = !!st.tidal_infinite_play_enabled;
     tidalInfinitePlayMode = normalizeTidalInfinitePlayMode(st.tidal_infinite_play_mode);
 
-    q9dInfinitePlayProvider = normalizeQ9dProvider(
-        st.infinite_play_provider ||
-        q9dInfinitePlayProvider
-    );
-
     updatePlayerInfinitePlayControl();
     if (!lastfmReady && tidalInfinitePlayMode !== "same_artist") {
         tidalInfinitePlayMode = "same_artist";
@@ -10122,22 +10103,14 @@ function buildInfinitePlaySection(st) {
 
     titleRow.appendChild(titleLead);
 
-    titleRow.appendChild(
-        buildQ9dProviderSelector(
-            "infinite_play",
-            q9dInfinitePlayProvider,
-            "Infinite Play provider"
-        )
-    );
-
     sec.appendChild(titleRow);
 
     var desc = document.createElement("div");
     desc.className   = "settingsSectionDesc";
-    desc.textContent = "When enabled, SROVA uses Last.fm recommendations from the ending track\u2019s artist and adds tracks from your selected streaming service to the queue.";
+    desc.textContent = "When enabled, SROVA uses Last.fm recommendations from the ending track\u2019s artist and adds tracks from your most recently started streaming service to the queue.";
     sec.appendChild(desc);
 
-    var note = buildLastfmFeatureNote("Requires the selected streaming service, Last.fm setup, and a playable seed track.");
+    var note = buildLastfmFeatureNote("Requires an available streaming service, Last.fm setup, and a playable seed track.");
     sec.appendChild(note);
 
     var row = document.createElement("div");
@@ -12255,6 +12228,14 @@ function updatePlayerInfinitePlayControl() {
         }
     }
 
+    // TLR-FE-POLISH-3: authoritative TLR ownership overrides only
+    // the shared Infinite Play control's visual presentation.
+    // Q9 provider memory and the Q10B transition latch stay intact.
+    if (document.body &&
+        document.body.classList.contains("tlrPlaybackOrigin")) {
+        uiVisible = false;
+    }
+
     var mode = normalizeTidalInfinitePlayMode(tidalInfinitePlayMode);
     var modeClass = getInfinitePlayModeClass(mode);
     var modeLabel = getInfinitePlayModeLabel(mode);
@@ -12294,6 +12275,10 @@ function updatePlayerInfinitePlayControl() {
 
 function openPlayerInfinitePlayMenu() {
     if (!playerInfinitePlayControl || !shouldShowInfinitePlayUi(tidalInfinitePlayEnabled)) { return; }
+    if (document.body &&
+        document.body.classList.contains("tlrPlaybackOrigin")) {
+        return;
+    }
     playerInfinitePlayControl.classList.add("infinite-play-menu-open");
     updatePlayerInfinitePlayControl();
 }
@@ -12307,6 +12292,10 @@ function closePlayerInfinitePlayMenu() {
 
 function togglePlayerInfinitePlayMenu() {
     if (!playerInfinitePlayControl || !shouldShowInfinitePlayUi(tidalInfinitePlayEnabled)) { return; }
+    if (document.body &&
+        document.body.classList.contains("tlrPlaybackOrigin")) {
+        return;
+    }
     if (playerInfinitePlayControl.classList.contains("infinite-play-menu-open")) {
         closePlayerInfinitePlayMenu();
     } else {
@@ -16797,7 +16786,7 @@ function applyStreamingProviderPresentation() {
         '[data-source-switch="streaming"]'
     ).forEach(function(button) {
         button.textContent =
-            presentation.label;
+            presentation.dual ? "ONLINE" : presentation.label;
 
         button.setAttribute(
             "onclick",
@@ -17106,7 +17095,7 @@ function buildSourceSwitcher(activeSource) {
     ) {
         streamingItem = item(
             "streaming",
-            streamingPresentation.label,
+            streamingPresentation.dual ? "ONLINE" : streamingPresentation.label,
             streamingPresentation.handler
         );
     }
@@ -17185,7 +17174,7 @@ function requireSrovaTidalLogin(onReady) {
 
         updateLoginBtn(false, {skipSettingsRefresh: true});
         _srovaSetupGuardBlocked(
-            "Please log in to your TIDAL account first."
+            "Please sign in to an online streaming service first."
         );
     })
     .catch(function() {
@@ -21869,6 +21858,14 @@ function showQobuzTrackArtworkMenu(
         }
     );
 
+    addMenuButton(
+        "bookmark_add",
+        "Add to The Listening Room",
+        function() {
+            tlrAddTrack(payload[0]);
+        }
+    );
+
     var qobuzPlaylistTracks =
         normalizeQobuzPlaylistTracks(
             payload
@@ -23553,6 +23550,9 @@ function showLocalAlbumTrackMenu(anchorEl, track, indexInContext, ctxCover, e) {
     });
     addMenuButton("add_to_queue", "Add to Queue", function() {
         submitQueueTracks(payload, "queue");
+    });
+    addMenuButton("bookmark_add", "Add to The Listening Room", function() {
+        tlrAddTrack(payload[0]);
     });
 
     positionQueuePopover(anchorEl, popover);
@@ -30799,6 +30799,9 @@ function showLocalSearchTrackMenu(anchorEl, track, e) {
     addMenuButton("add_to_queue", "Add to Queue", function() {
         submitQueueTracks(payload, "queue");
     });
+    addMenuButton("bookmark_add", "Add to The Listening Room", function() {
+        tlrAddTrack(payload[0]);
+    });
 
     positionQueuePopover(anchorEl, popover);
 }
@@ -31050,6 +31053,9 @@ function showTidalTrackArtworkMenu(anchorEl, item, e, allowRadio) {
     });
     addMenuButton("add_to_queue", "Add to Queue", function() {
         submitQueueTracks(payload, "queue");
+    });
+    addMenuButton("bookmark_add", "Add to The Listening Room", function() {
+        tlrAddTrack(payload[0]);
     });
     if (trackIds.length) {
         addMenuButton("playlist_add", "Add to Playlist", function() {
@@ -31671,6 +31677,17 @@ function showQueuePopover(anchorEl, tracksList, e) {
 
     popover.appendChild(btnNext);
     popover.appendChild(btnAdd);
+    if (Array.isArray(tracksList) && tracksList.length === 1) {
+        var btnTLR = document.createElement("button");
+        btnTLR.className = "queuePopoverBtn";
+        btnTLR.innerHTML = '<span class="material-icons">bookmark_add</span> Add to The Listening Room';
+        btnTLR.onclick = function(ev) {
+            ev.stopPropagation();
+            closeActivePopover();
+            tlrAddTrack(tracksList[0]);
+        };
+        popover.appendChild(btnTLR);
+    }
     if (allQobuzTracks) {
         var btnQobuzPlaylist =
             document.createElement("button");
@@ -33095,6 +33112,7 @@ function loadQueue(options) {
 
             if (preserveScroll) {
                 requestAnimationFrame(function() {
+                    if (currentSrovaView === "tlr") { return; }
                     setSrovaElementScrollTop(preservedScroller, preservedScrollTop);
                 });
             }
@@ -33109,6 +33127,7 @@ function loadQueue(options) {
 function autoPositionPlayQueueOnCurrent(npRow) {
     if (!npRow || !queueView) { return; }
     requestAnimationFrame(function() {
+        if (currentSrovaView === "tlr") { return; }
         var scroller = getSrovaBestScrollContainer(queueView);
         var rowH = npRow.offsetHeight || 68;
         var rowTop = getSrovaElementTopInScroller(npRow, scroller);
@@ -33191,11 +33210,21 @@ function renderQueue(data, options) {
     clearAllBtn.className   = "queueCtrlBtn queueCtrlText queueCtrlDanger";
     clearAllBtn.textContent = "Clear All";
     clearAllBtn.onclick = function() {
-        fetch("/tidal/queue/clear").then(function() {
-            loadQueue();
-            applyStandbyPlayerBar();
-            pollStatus();
-        });
+        // TM-31A: confirmation and inactive-collection ownership protection.
+        tlrConfirmNormalQueueClearAll(function() {
+            fetch("/tidal/queue/clear")
+                .then(function(res) { return res.json(); })
+                .then(function(result) {
+                    if (result && (result.error || result.ok === false)) {
+                        showQueueActionToast("Could not clear Play Queue.", true);
+                        return;
+                    }
+                    loadQueue({preserveScroll: true});
+                    // Do not force standby: the TLR may own the active DAC.
+                    pollStatus();
+                })
+                .catch(function() { showQueueActionToast("Could not clear Play Queue.", true); });
+        }, data);
     };
 
     bar.appendChild(backBtn);

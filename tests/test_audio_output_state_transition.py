@@ -77,6 +77,7 @@ def test_output_transition_switching(monkeypatch):
 
 def test_output_transition_active_after_fallback():
     app = _make_app()
+    app.player = SimpleNamespace(requested_driver="ALSA")
 
     mod.on_output_state_transition(app, "fallback", "active", None)
 

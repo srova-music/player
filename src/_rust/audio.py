@@ -1,12 +1,15 @@
 import ctypes
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
 from pathlib import Path
 from collections import deque
+from dataclasses import dataclass
+from enum import IntEnum
 
 from gi.repository import GLib
 import gi
@@ -47,6 +50,90 @@ def _driver_key(driver_name):
     return compact
 
 
+class CheckedPositionStatus(IntEnum):
+    INVALID_ARGUMENT = -1
+    OK = 0
+    UNAVAILABLE = 1
+    QUERY_FAILED = 2
+    STALE_EPOCH = 3
+    EPOCH_CHANGED = 4
+
+    CLOSED = -2
+    ENGINE_UNAVAILABLE = -3
+    MISSING_HANDLE = -4
+    MISSING_SYMBOL = -5
+    CALL_FAILED = -6
+    UNKNOWN_STATUS = -7
+    MALFORMED_RESULT = -8
+
+
+@dataclass(frozen=True)
+class CheckedPosition:
+    status: CheckedPositionStatus
+    position_seconds: float | None = None
+    media_epoch: int | None = None
+
+
+class _CompletionReceipt:
+    # Stable native slots for the distinct terminal effects.
+    _EFFECT_SLOTS = {
+        "delivery": 0, "application_delivery": 1, "advance": 2,
+        "local_queue_position": 3, "recommend": 4, "append": 5,
+        "qobuz_stop": 6, "certificate": 7,
+    }
+
+    def claim(self, player, effect):
+        core = self.core
+        slot = self._EFFECT_SLOTS.get(effect)
+        if (slot is None or self.after_stop is not None
+                or player._rust is not core or core._closed):
+            return False
+        return core.claim_completion_effect(self.receipt_id, slot)
+
+    def __init__(self, core, epoch, receipt_id):
+        self.core = core
+        self.epoch = epoch
+        self.receipt_id = receipt_id
+        self.after_stop = None
+
+    def current(self, player):
+        # Caller holds this Engine's call lock.
+        core = self.core
+        if player._rust is not core or core._closed or self.after_stop is not None:
+            return False
+        return (core.get_media_epoch() == self.epoch
+                and core.get_completion_receipt() == self.receipt_id)
+
+from contextvars import ContextVar
+
+_FD02_ERROR_ORIGIN = ContextVar(
+    "_FD02_ERROR_ORIGIN", default=None
+)
+
+_FD02_URI_OWNER = ContextVar(
+    "_FD02_URI_OWNER", default=None
+)
+
+
+# Native callback v2 provenance values.
+_FD02_NOTIFY_ORDINARY = 0
+_FD02_NOTIFY_FATAL = 1
+_FD02_NOTIFY_INITIALIZATION = 2
+_FD02_NOTIFY_HISTORICAL = 3
+_FD02_NOTIFY_COMMITTED = 4
+_FD02_NOTIFY_OUTPUT_UNAVAILABLE = 5
+_FD02_NOTIFY_UNRESOLVED = 6
+
+
+def _fd02_notification_stamp(core):
+    return (
+        core,
+        core._completion_cut,
+        getattr(core, "_fd02_recovery_generation", 0),
+        core._last_eos_receipt,
+    )
+
+
 class _RustAudioCore:
     EVENT_STATE = 1
     EVENT_ERROR = 2
@@ -54,6 +141,16 @@ class _RustAudioCore:
     EVENT_TAG = 4
 
     def __init__(self):
+        self._rac_get_position_checked = None
+        self._rac_get_completion_receipt = None
+        self._rac_claim_completion_effect = None
+        self._pump_callbacks = None
+        self._notifications = deque()
+        self._event_draining = False
+        self._event_delivery_lock = threading.RLock()
+        self._last_eos_receipt = 0
+        self._completion_cut = 0
+        self._pipewire_clock_serial = 0
         self.lib = None
         self.handle = None
         self.available = False
@@ -118,6 +215,16 @@ class _RustAudioCore:
 
             lib.rac_get_position.restype = ctypes.c_int
             lib.rac_get_position.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
+            checked_position = getattr(lib, "rac_get_position_checked", None)
+            if checked_position is not None:
+                checked_position.restype = ctypes.c_int
+                checked_position.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_uint64),
+                ]
+                self._rac_get_position_checked = checked_position
 
             lib.rac_get_duration.restype = ctypes.c_int
             lib.rac_get_duration.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
@@ -137,6 +244,21 @@ class _RustAudioCore:
 
             lib.rac_pump_events.restype = ctypes.c_int
             lib.rac_pump_events.argtypes = [ctypes.c_void_p]
+
+            receipt = getattr(lib, "rac_get_completion_receipt", None)
+            if receipt is not None:
+                receipt.restype = ctypes.c_uint64
+                receipt.argtypes = [ctypes.c_void_p]
+                self._rac_get_completion_receipt = receipt
+            claim = getattr(lib, "rac_claim_completion_effect", None)
+            if claim is not None:
+                claim.restype = ctypes.c_int
+                claim.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32]
+                self._rac_claim_completion_effect = claim
+
+            if hasattr(lib, "rac_get_media_epoch"):
+                lib.rac_get_media_epoch.restype = ctypes.c_uint64
+                lib.rac_get_media_epoch.argtypes = [ctypes.c_void_p]
 
             lib.rac_set_output.restype = ctypes.c_int
             lib.rac_set_output.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
@@ -304,6 +426,10 @@ class _RustAudioCore:
             if hasattr(lib, "rac_set_pipewire_pro_audio"):
                 lib.rac_set_pipewire_pro_audio.restype = ctypes.c_int
                 lib.rac_set_pipewire_pro_audio.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            if hasattr(lib, "rac_get_pipewire_clock_metadata"):
+                lib.rac_get_pipewire_clock_metadata.restype = ctypes.c_void_p
+                lib.rac_get_pipewire_clock_metadata.argtypes = []
+
             if hasattr(lib, "rac_get_runtime_snapshot"):
                 lib.rac_get_runtime_snapshot.restype = ctypes.c_void_p
                 lib.rac_get_runtime_snapshot.argtypes = [ctypes.c_void_p]
@@ -388,17 +514,34 @@ class _RustAudioCore:
 
     def close(self):
         with self._call_lock:
-            if self._closed:
-                return
-            self._closed = True
-            if self.lib is not None and self.handle:
-                try:
-                    if self._event_cb_fn is not None:
-                        self.lib.rac_set_event_callback(self.handle, ctypes.c_void_p(), ctypes.c_void_p())
-                    self.lib.rac_free(self.handle)
-                except Exception:
-                    pass
-            self.handle = None
+            if not self._closed:
+                self._closed = True
+                self._notifications.clear()
+                self._event_py_cb = None
+                if self.lib is not None and self.handle:
+                    try:
+                        if self._event_cb_fn is not None:
+                            register = getattr(
+                                self,
+                                "_event_callback_registration",
+                                self.lib.rac_set_event_callback,
+                            )
+                            register(
+                                self.handle,
+                                ctypes.c_void_p(),
+                                ctypes.c_void_p(),
+                            )
+                    except Exception:
+                        logger.exception("Native event callback detach failed")
+                    try:
+                        self.lib.rac_free(self.handle)
+                    except Exception:
+                        logger.exception("Native Engine close failed")
+                self.handle = None
+        # An already selected listener can finish. Wait without the Engine
+        # lock, including when another thread has already closed the handle.
+        with self._event_delivery_lock:
+            pass
 
     def _call_int(self, fn_name, *args, default_rc=-99):
         if (not self.available) or self._closed:
@@ -406,11 +549,69 @@ class _RustAudioCore:
         with self._call_lock:
             if self._closed or not self.handle:
                 return -1
+            if (fn_name in ("rac_play", "rac_set_uri")
+                    and getattr(self, "_output_route_uncertain", False)):
+                return -2
             try:
                 fn = getattr(self.lib, fn_name, None)
                 if fn is None:
                     return -2
-                return int(fn(self.handle, *args))
+
+                transport_cut = fn_name in (
+                    "rac_play", "rac_pause", "rac_stop", "rac_seek",
+                    "rac_set_uri", "rac_set_output", "rac_set_output_tuned",
+                )
+
+                previously_playing = getattr(
+                    self, "_fd02_recovery_play_allowed", False
+                )
+
+                restore_active_output = False
+
+                if (
+                    fn_name in ("rac_set_output", "rac_set_output_tuned")
+                    and previously_playing
+                    and not getattr(self, "_output_route_uncertain", False)
+                ):
+                    receipt_getter = getattr(
+                        self, "_rac_get_completion_receipt", None
+                    )
+
+                    if callable(receipt_getter):
+                        try:
+                            restore_active_output = (
+                                int(receipt_getter(self.handle)) == 0
+                                and self.is_playing()
+                            )
+                        except Exception:
+                            # Unproved playback ownership must not
+                            # authorize automatic transport recovery.
+                            restore_active_output = False
+
+                if transport_cut:
+                    self._completion_cut += 1
+                    self._fd02_uri_preparation = None
+                    self._fd02_recovery_play_allowed = False
+
+                if fn_name == "rac_set_pipewire_clock_rate":
+                    self._pipewire_clock_serial += 1
+
+                rc = int(fn(self.handle, *args))
+
+                if fn_name == "rac_play" and rc == 0:
+                    self._fd02_recovery_play_allowed = True
+
+                if fn_name == "rac_seek" and rc in (0, -3):
+                    self._fd02_recovery_play_allowed = previously_playing
+
+                if (
+                    fn_name in ("rac_set_output", "rac_set_output_tuned")
+                    and rc == 0
+                    and restore_active_output
+                ):
+                    self._fd02_recovery_play_allowed = True
+
+                return rc
             except Exception:
                 logger.exception("Rust audio core call failed: %s", fn_name)
                 return default_rc
@@ -418,40 +619,272 @@ class _RustAudioCore:
     def set_event_callback(self, py_callback):
         if (not self.available) or self._closed:
             return
-        self._event_py_cb = py_callback
-        cb_type = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)
 
-        @cb_type
-        def _trampoline(evt, msg_ptr, _user_data):
-            if self._event_py_cb is None:
-                return
-            msg = ""
-            if msg_ptr:
-                try:
-                    msg = ctypes.cast(msg_ptr, ctypes.c_char_p).value.decode("utf-8", "ignore")
-                except Exception:
-                    msg = ""
-            try:
-                self._event_py_cb(int(evt), msg)
-            except Exception:
-                logger.exception("Rust audio event callback failed")
-
-        self._event_cb_fn = _trampoline
         with self._call_lock:
             if self._closed or not self.handle:
                 return
-            self.lib.rac_set_event_callback(self.handle, ctypes.cast(self._event_cb_fn, ctypes.c_void_p), ctypes.c_void_p())
+
+            if self._event_cb_fn is not None:
+                self._event_py_cb = py_callback
+                return
+
+            register = getattr(
+                self.lib, "rac_set_event_callback_v2", None
+            )
+            get_attempt = getattr(
+                self.lib, "rac_get_notification_attempt", None
+            )
+
+            use_v2 = (
+                callable(register) and callable(get_attempt)
+            )
+
+            if use_v2:
+                register.restype = ctypes.c_int
+                register.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
+                get_attempt.restype = ctypes.c_uint64
+                get_attempt.argtypes = [ctypes.c_void_p]
+            else:
+                register = self.lib.rac_set_event_callback
+
+            def _enqueue(evt, msg_ptr, provenance=None, attempt_id=0):
+                msg = ""
+                if msg_ptr:
+                    try:
+                        msg = ctypes.cast(
+                            msg_ptr, ctypes.c_char_p
+                        ).value.decode("utf-8", "ignore")
+                    except Exception:
+                        msg = ""
+
+                with self._call_lock:
+                    callback = self._event_py_cb
+                    if self._closed or callback is None:
+                        return
+
+                    origin = None
+
+                    if evt == self.EVENT_ERROR:
+                        origin = _fd02_notification_stamp(self)
+
+                        if provenance is not None:
+                            origin = (
+                                *origin,
+                                int(provenance),
+                                int(attempt_id),
+                            )
+
+                    if (
+                        evt == self.EVENT_EOS
+                        and provenance is not None
+                        and (
+                            provenance != _FD02_NOTIFY_COMMITTED
+                            or not attempt_id
+                        )
+                    ):
+                        logger.warning(
+                            "Native EOS lacks committed provenance"
+                        )
+                        return
+
+                    if evt == self.EVENT_EOS and provenance is not None:
+                        origin = (
+                            int(provenance),
+                            int(attempt_id),
+                        )
+
+                    record = (callback, int(evt), msg, origin)
+
+                    if self._pump_callbacks is not None:
+                        self._pump_callbacks.append(record)
+                    elif evt != self.EVENT_EOS:
+                        self._notifications.append(record)
+
+            if use_v2:
+                cb_type = ctypes.CFUNCTYPE(
+                    None,
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_uint64,
+                    ctypes.c_void_p,
+                )
+
+                @cb_type
+                def _trampoline(evt, msg_ptr, provenance,
+                                attempt_id, _user_data):
+                    _enqueue(
+                        evt, msg_ptr, provenance, attempt_id
+                    )
+
+            else:
+                cb_type = ctypes.CFUNCTYPE(
+                    None,
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_void_p,
+                )
+
+                @cb_type
+                def _trampoline(evt, msg_ptr, _user_data):
+                    _enqueue(evt, msg_ptr)
+
+            rc = register(
+                self.handle,
+                ctypes.cast(_trampoline, ctypes.c_void_p),
+                ctypes.c_void_p(),
+            )
+
+            if rc != 0:
+                logger.warning(
+                    "Native event callback registration failed: rc=%s",
+                    rc,
+                )
+                return
+
+            self._event_callback_registration = register
+            self._rac_get_notification_attempt = (
+                get_attempt if use_v2 else None
+            )
+            self._event_cb_fn = _trampoline
+            self._event_py_cb = py_callback
+
+    def get_notification_attempt(self):
+        with self._call_lock:
+            getter = getattr(
+                self, "_rac_get_notification_attempt", None
+            )
+
+            if self._closed or not self.handle or getter is None:
+                return 0
+
+            try:
+                return int(getter(self.handle))
+            except Exception:
+                logger.exception("Native notification identity query failed")
+                return 0
 
     def pump_events(self):
-        if (not self.available) or self._closed:
-            return 0
         with self._call_lock:
-            if self._closed or not self.handle:
+            if self._closed or not self.handle or self._event_draining:
+                return 0
+            self._event_draining = True
+
+        try:
+            with self._call_lock:
+                if self._closed:
+                    return 0
+                batch = []
+                self._pump_callbacks = batch
+                count = 0
+                try:
+                    count = int(self.lib.rac_pump_events(self.handle))
+                    if count >= 0 and any(evt == self.EVENT_EOS for _, evt, _, _ in batch):
+                        epoch = self.get_media_epoch()
+                        message = f"eos:epoch:{epoch}"
+                        for pos, (callback, evt, msg, origin) in enumerate(batch):
+                            if evt != self.EVENT_EOS or not epoch or msg != message:
+                                continue
+
+                            # The native pump has returned. Associate only
+                            # the committed notification of the attempt
+                            # that owns the current native receipt.
+                            if origin is not None:
+                                if origin != (
+                                    _FD02_NOTIFY_COMMITTED,
+                                    self.get_notification_attempt(),
+                                ) or not origin[1]:
+                                    logger.warning(
+                                        "Native EOS attempt mismatch"
+                                    )
+                                    continue
+
+                            receipt_id = self.get_completion_receipt()
+
+                            if receipt_id > self._last_eos_receipt:
+                                receipt = _CompletionReceipt(
+                                    self, epoch, receipt_id,
+                                )
+                                batch[pos] = (
+                                    callback, evt, msg, receipt,
+                                )
+                                self._last_eos_receipt = receipt_id
+
+                            break
+                except Exception:
+                    logger.exception("Native event pump failed")
+                    count = 0
+                finally:
+                    self._pump_callbacks = None
+                    self._notifications.extend(
+                        row for row in batch
+                        if row[1] != self.EVENT_EOS
+                        or isinstance(row[3], _CompletionReceipt)
+                    )
+
+            while True:
+                with self._event_delivery_lock:
+                    with self._call_lock:
+                        if self._closed or not self._notifications:
+                            return count
+                        callback, evt, msg, receipt = self._notifications.popleft()
+                    try:
+                        if evt == self.EVENT_ERROR:
+                            token = _FD02_ERROR_ORIGIN.set(receipt)
+                            try:
+                                callback(evt, msg)
+                            finally:
+                                _FD02_ERROR_ORIGIN.reset(token)
+                        elif receipt is None:
+                            callback(evt, msg)
+                        else:
+                            callback(evt, msg, receipt)
+                    except Exception:
+                        # The listener could have already acted. An accepted EOS
+                        # notification is attempted once, even if delivery fails.
+                        logger.exception("Rust audio event callback failed: event=%s", evt)
+        finally:
+            with self._call_lock:
+                self._event_draining = False
+
+    def claim_completion_effect(self, receipt_id, slot):
+        with self._call_lock:
+            if self._closed or not self.handle or self._rac_claim_completion_effect is None:
+                return False
+            try:
+                return self._rac_claim_completion_effect(self.handle, receipt_id, slot) == 1
+            except Exception:
+                logger.exception("Native EOS effect claim failed")
+                return False
+
+    def get_completion_receipt(self):
+        with self._call_lock:
+            if self._closed or not self.handle or self._rac_get_completion_receipt is None:
                 return 0
             try:
-                return int(self.lib.rac_pump_events(self.handle))
+                return int(self._rac_get_completion_receipt(self.handle))
             except Exception:
+                logger.exception("Native EOS receipt query failed")
                 return 0
+
+    def get_media_epoch(self):
+        """Native media identity; None means this library lacks EOS provenance."""
+        if not self.available or self._closed or not self.handle:
+            return None
+        if not hasattr(self.lib, "rac_get_media_epoch"):
+            return None
+        with self._call_lock:
+            if self._closed or not self.handle:
+                return None
+            try:
+                return int(self.lib.rac_get_media_epoch(self.handle))
+            except Exception:
+                logger.exception("Native EOS epoch query failed")
+                return None
 
     def set_uri(self, uri):
         data = str(uri or "").encode("utf-8", "ignore")
@@ -486,18 +919,25 @@ class _RustAudioCore:
         dev = str(device_id or "").strip()
         drv_b = drv.encode("utf-8", "ignore")
         dev_b = dev.encode("utf-8", "ignore") if dev else None
-        if hasattr(self.lib, "rac_set_output_tuned"):
-            rc = self._call_int(
-                "rac_set_output_tuned",
-                drv_b,
-                dev_b,
-                ctypes.c_int(int(buffer_us or 0)),
-                ctypes.c_int(int(latency_us or 0)),
-                ctypes.c_int(1 if exclusive else 0),
-                default_rc=-2,
-            )
-        else:
-            rc = self._call_int("rac_set_output", drv_b, dev_b, default_rc=-2)
+        with self._call_lock:
+            if hasattr(self.lib, "rac_set_output_tuned"):
+                rc = self._call_int(
+                    "rac_set_output_tuned",
+                    drv_b,
+                    dev_b,
+                    ctypes.c_int(int(buffer_us or 0)),
+                    ctypes.c_int(int(latency_us or 0)),
+                    ctypes.c_int(1 if exclusive else 0),
+                    default_rc=-2,
+                )
+            else:
+                rc = self._call_int("rac_set_output", drv_b, dev_b, default_rc=-2)
+            if rc == 0:
+                self._output_route_uncertain = False
+            elif rc not in (-1, -3, -11, -12, -13, -14, -15, -16, -17):
+                # Native -4 follows sink installation. Bridge -2 and unknown
+                # errors lack a reliable pre-installation guarantee.
+                self._output_route_uncertain = True
         if rc == 0:
             logger.info(
                 "Rust output route applied: driver=%s device=%s buffer_us=%s latency_us=%s exclusive=%s",
@@ -768,8 +1208,8 @@ class _RustAudioCore:
         if not hasattr(self.lib, "rac_lv2_add_slot"):
             return None, -3
         out_ptr = ctypes.c_char_p(None)
-        rc = self.lib.rac_lv2_add_slot(
-            self.handle, uri.encode() if isinstance(uri, str) else uri, ctypes.byref(out_ptr)
+        rc = self._call_int(
+            "rac_lv2_add_slot", uri.encode() if isinstance(uri, str) else uri, ctypes.byref(out_ptr)
         )
         if rc == 0 and out_ptr.value is not None:
             slot_id = out_ptr.value.decode()
@@ -783,8 +1223,8 @@ class _RustAudioCore:
             return -1
         if not hasattr(self.lib, "rac_lv2_restore_slot"):
             return -3
-        return self.lib.rac_lv2_restore_slot(
-            self.handle,
+        return self._call_int(
+            "rac_lv2_restore_slot",
             slot_id.encode() if isinstance(slot_id, str) else slot_id,
             uri.encode() if isinstance(uri, str) else uri,
         )
@@ -794,15 +1234,15 @@ class _RustAudioCore:
             return -1
         if not hasattr(self.lib, "rac_lv2_clear_slots_for_restore"):
             return -3
-        return self.lib.rac_lv2_clear_slots_for_restore(self.handle)
+        return self._call_int("rac_lv2_clear_slots_for_restore")
 
     def lv2_restore_slot_deferred(self, slot_id, uri):
         if (not self.available) or self._closed:
             return -1
         if not hasattr(self.lib, "rac_lv2_restore_slot_deferred"):
             return -3
-        return self.lib.rac_lv2_restore_slot_deferred(
-            self.handle,
+        return self._call_int(
+            "rac_lv2_restore_slot_deferred",
             slot_id.encode() if isinstance(slot_id, str) else slot_id,
             uri.encode() if isinstance(uri, str) else uri,
         )
@@ -812,15 +1252,15 @@ class _RustAudioCore:
             return -1
         if not hasattr(self.lib, "rac_lv2_finish_restore_slots"):
             return -3
-        return self.lib.rac_lv2_finish_restore_slots(self.handle)
+        return self._call_int("rac_lv2_finish_restore_slots")
 
     def lv2_remove_slot(self, slot_id):
         if (not self.available) or self._closed:
             return -1
         if not hasattr(self.lib, "rac_lv2_remove_slot"):
             return -3
-        return self.lib.rac_lv2_remove_slot(
-            self.handle, slot_id.encode() if isinstance(slot_id, str) else slot_id
+        return self._call_int(
+            "rac_lv2_remove_slot", slot_id.encode() if isinstance(slot_id, str) else slot_id
         )
 
     def lv2_set_slot_enabled(self, slot_id, enabled):
@@ -828,8 +1268,8 @@ class _RustAudioCore:
             return -1
         if not hasattr(self.lib, "rac_lv2_set_slot_enabled"):
             return -3
-        return self.lib.rac_lv2_set_slot_enabled(
-            self.handle,
+        return self._call_int(
+            "rac_lv2_set_slot_enabled",
             slot_id.encode() if isinstance(slot_id, str) else slot_id,
             ctypes.c_int(1 if enabled else 0),
         )
@@ -839,8 +1279,8 @@ class _RustAudioCore:
             return -1
         if not hasattr(self.lib, "rac_lv2_set_port_value"):
             return -3
-        return self.lib.rac_lv2_set_port_value(
-            self.handle,
+        return self._call_int(
+            "rac_lv2_set_port_value",
             slot_id.encode() if isinstance(slot_id, str) else slot_id,
             symbol.encode() if isinstance(symbol, str) else symbol,
             ctypes.c_float(float(value)),
@@ -899,6 +1339,26 @@ class _RustAudioCore:
         data = str(device_id or "").encode("utf-8", "ignore")
         return self._call_int("rac_set_pipewire_pro_audio", data, default_rc=-3)
 
+    def get_pipewire_clock_metadata(self):
+        with self._call_lock:
+            if self._closed or not self.handle:
+                return {}
+            lib = self.lib
+            read = getattr(lib, "rac_get_pipewire_clock_metadata", None)
+        if read is None:
+            return {}
+        raw = None
+        try:
+            # This export has no Engine parameter; only the loaded CDLL is retained.
+            raw = read()
+            return json.loads(ctypes.string_at(raw)) if raw else {}
+        except Exception:
+            logger.exception("Native PipeWire metadata read failed")
+            return {}
+        finally:
+            if raw:
+                lib.rac_free_string(raw)
+
     def get_runtime_snapshot(self):
         if (not self.available) or self._closed:
             return None
@@ -954,6 +1414,52 @@ class _RustAudioCore:
             except Exception:
                 pass
         return 0.0
+
+    def get_position_checked(self, expected_epoch: int) -> CheckedPosition:
+        """Return position evidence for the expected native media epoch."""
+        status = CheckedPositionStatus
+        if type(expected_epoch) is not int or not 0 < expected_epoch < (1 << 64):
+            return CheckedPosition(status.INVALID_ARGUMENT)
+
+        with self._call_lock:
+            if self._closed:
+                return CheckedPosition(status.CLOSED)
+            if self.lib is None:
+                return CheckedPosition(status.ENGINE_UNAVAILABLE)
+            if not self.handle:
+                return CheckedPosition(status.MISSING_HANDLE)
+            if not self.available:
+                return CheckedPosition(status.ENGINE_UNAVAILABLE)
+
+            fn = self._rac_get_position_checked
+            if fn is None:
+                return CheckedPosition(status.MISSING_SYMBOL)
+
+            position = ctypes.c_double(float("nan"))
+            epoch = ctypes.c_uint64(0)
+            try:
+                rc = int(fn(
+                    self.handle,
+                    ctypes.c_uint64(expected_epoch),
+                    ctypes.byref(position),
+                    ctypes.byref(epoch),
+                ))
+            except Exception:
+                return CheckedPosition(status.CALL_FAILED)
+
+            if rc not in (-1, 0, 1, 2, 3, 4):
+                return CheckedPosition(status.UNKNOWN_STATUS)
+            if rc != 0:
+                return CheckedPosition(status(rc))
+
+            if (epoch.value != expected_epoch
+                    or not math.isfinite(position.value)
+                    or position.value < 0.0):
+                return CheckedPosition(status.MALFORMED_RESULT)
+
+            return CheckedPosition(
+                status.OK, position.value, epoch.value,
+            )
 
     def get_duration(self):
         if (not self.available) or self._closed:
@@ -1413,19 +1919,9 @@ class RustAudioPlayerAdapter:
             pass
         return {}
 
-    def _read_pipewire_clock_metadata(self):
-        # Use Rust C API snapshot only (no command-line dependency).
-        snap = self._read_runtime_snapshot()
-        try:
-            pw = snap.get("pipewire", {}) if isinstance(snap, dict) else {}
-            if isinstance(pw, dict) and (pw.get("force_rate") is not None or pw.get("allowed_rates_raw")):
-                return {
-                    "force_rate": int(pw.get("force_rate", 0) or 0),
-                    "allowed_rates_raw": str(pw.get("allowed_rates_raw", "") or ""),
-                }
-        except Exception:
-            pass
-        return {}
+    def _read_pipewire_clock_metadata(self, core=None):
+        metadata = (self._rust if core is None else core).get_pipewire_clock_metadata()
+        return metadata if isinstance(metadata, dict) else {}
 
     @staticmethod
     def _parse_allowed_rates(raw):
@@ -1440,10 +1936,10 @@ class RustAudioPlayerAdapter:
                 pass
         return nums
 
-    def _wait_pipewire_metadata(self, check_fn, timeout_s=0.45, interval_s=0.05):
+    def _wait_pipewire_metadata(self, check_fn, timeout_s=0.45, interval_s=0.05, *, core=None):
         deadline = time.monotonic() + max(0.05, float(timeout_s or 0.45))
         while True:
-            meta = self._read_pipewire_clock_metadata()
+            meta = self._read_pipewire_clock_metadata(core)
             ok = False
             try:
                 ok = bool(check_fn(meta))
@@ -1455,36 +1951,60 @@ class RustAudioPlayerAdapter:
                 return meta, False
             time.sleep(max(0.01, float(interval_s or 0.05)))
 
-    def _release_pipewire_clock_override(self, reason="idle"):
+    def _release_pipewire_clock_override(self, reason="idle", *, defer_verification=False):
         """
         Release global PipeWire force-rate so other apps can negotiate freely.
         """
         try:
-            driver = str(getattr(self, "current_driver", "") or "")
-            if driver != "PipeWire":
+            if (getattr(self, "current_driver", "") != "PipeWire"
+                    or getattr(self, "exclusive_lock_mode", False)):
                 return
-            if bool(getattr(self, "exclusive_lock_mode", False)):
-                return
-            # Keep allowed-rates but release force-rate lock.
-            rc = self._rust.set_pipewire_clock_rate(0)
+            core = self._rust
+            with core._call_lock:
+                if self._rust is not core or core._closed:
+                    return
+                rc = core.set_pipewire_clock_rate(0)
+                stamp = (id(core), core._completion_cut, core._pipewire_clock_serial)
+                self._pw_release_stamp = stamp
             if rc != 0:
                 logger.warning("PipeWire force-rate release failed rc=%s (reason=%s)", rc, reason)
-            meta, released_ok = self._wait_pipewire_metadata(
-                lambda m: int(m.get("force_rate", 0) or 0) == 0,
-                timeout_s=1.4,
-                interval_s=0.06,
-            )
-            if not released_ok:
-                effective = int(meta.get("force_rate", 0) or 0)
-                logger.warning(
-                    "PipeWire force-rate release verify failed (reason=%s): c_api_rc=%s observed=%s",
-                    reason,
-                    rc,
-                    effective,
-                )
-                return
-            self._pw_target_rate_hz = 0
-            logger.info("PipeWire force-rate released (reason=%s)", reason)
+
+            def current():
+                return (self._rust is core and not core._closed
+                        and self._pw_release_stamp == stamp
+                        and stamp == (id(core), core._completion_cut, core._pipewire_clock_serial))
+
+            def verify():
+                deadline = time.monotonic() + 1.4
+                while True:
+                    with core._call_lock:
+                        if not current():
+                            return
+                    effective = self._read_pipewire_clock_metadata(core).get("force_rate")
+                    with core._call_lock:
+                        if not current():
+                            return
+                        confirmed = type(effective) is int and effective == 0
+                        expired = time.monotonic() >= deadline
+                        if confirmed:
+                            self._pw_target_rate_hz = 0
+                        if confirmed or expired:
+                            self._pw_release_stamp = None
+                    if confirmed:
+                        logger.info("PipeWire force-rate released (reason=%s)", reason)
+                        return
+                    if expired:
+                        logger.warning(
+                            "PipeWire force-rate release verify failed (reason=%s): c_api_rc=%s observed=%s",
+                            reason, rc, effective,
+                        )
+                        return
+                    time.sleep(0.06)
+
+            if defer_verification:
+                threading.Thread(target=verify, name="eos-pipewire-verify", daemon=True).start()
+            else:
+                verify()
         except Exception:
             logger.debug("PipeWire force-rate release skipped", exc_info=True)
 
@@ -1546,19 +2066,25 @@ class RustAudioPlayerAdapter:
     def _maybe_enforce_pipewire_rate(self, current_rate_hz=0, reason="periodic"):
         if not self._should_manage_pipewire_rate():
             return
-        target = int(self._pw_target_rate_hz or 0)
-        if target <= 0:
-            return
-        now = time.monotonic()
-        min_interval = max(1.0, float(self._pw_retry_backoff_s or 0.0))
-        if (now - float(self._pw_last_enforce_ts or 0.0)) < min_interval:
-            return
-        cur = int(current_rate_hz or 0)
-        if cur > 0 and abs(cur - target) <= 1:
-            self._pw_retry_backoff_s = 0.0
-            return
-        rc = self._rust.set_pipewire_clock_rate(target)
-        self._pw_last_enforce_ts = now
+        core = self._rust
+        with core._call_lock:
+            stamp = (id(core), core._completion_cut, core._pipewire_clock_serial)
+            if (self._rust is not core or core._closed or self._pw_release_stamp == stamp
+                    or getattr(core, "_output_route_uncertain", False)):
+                return
+            target = int(self._pw_target_rate_hz or 0)
+            if target <= 0:
+                return
+            now = time.monotonic()
+            min_interval = max(1.0, float(self._pw_retry_backoff_s or 0.0))
+            if (now - float(self._pw_last_enforce_ts or 0.0)) < min_interval:
+                return
+            cur = int(current_rate_hz or 0)
+            if cur > 0 and abs(cur - target) <= 1:
+                self._pw_retry_backoff_s = 0.0
+                return
+            rc = core.set_pipewire_clock_rate(target)
+            self._pw_last_enforce_ts = now
         if rc == 0:
             self._pw_retry_backoff_s = 0.0
             logger.info(
@@ -1579,15 +2105,19 @@ class RustAudioPlayerAdapter:
             )
 
     def _effective_output_selection(self):
-        driver = (
-            getattr(self, "current_driver", None)
-            or getattr(self, "requested_driver", None)
-        )
-        device_id = (
-            getattr(self, "current_device_id", None)
-            or getattr(self, "requested_device_id", None)
-        )
-        return driver, device_id
+        with self._rust._call_lock:
+            if getattr(self._rust, "_output_route_uncertain", False):
+                return None, None
+            restore = getattr(self, "_output_switch_restore", None)
+            if restore is not None:
+                return (
+                    restore.get("current_driver") or restore.get("requested_driver"),
+                    restore.get("current_device_id") or restore.get("requested_device_id"),
+                )
+            return (
+                getattr(self, "current_driver", None) or getattr(self, "requested_driver", None),
+                getattr(self, "current_device_id", None) or getattr(self, "requested_device_id", None),
+            )
 
     @staticmethod
     def _normalize_codec_label(raw):
@@ -1616,6 +2146,10 @@ class RustAudioPlayerAdapter:
         self._on_tag_callback = on_tag_callback
         self._on_spectrum_callback = on_spectrum_callback
         self._rust = _RustAudioCore()
+        # Native playback qualification observes every Python transport seek
+        # and native error even when the UI position cache masks a seek.
+        self._tm_seek_serial = 0
+        self._tm_error_serial = 0
         # Rust-only transport policy.
         self.stream_info = {
             "codec": "-",
@@ -1746,6 +2280,7 @@ class RustAudioPlayerAdapter:
         self._alsa_container_adapter_format = ""
         self._alsa_container_adapter_diag_sig = ""
         self._pw_target_rate_hz = 0
+        self._pw_release_stamp = None
         self._pw_allowed_rates_applied = False
         self._pw_last_enforce_ts = 0.0
         self._pw_last_probe_ts = 0.0
@@ -1821,17 +2356,18 @@ class RustAudioPlayerAdapter:
         )
 
     def _restore_output_switch_state(self):
-        restore = getattr(self, "_output_switch_restore", None)
-        if restore is None:
-            return False
-        self.requested_driver = restore.get("requested_driver")
-        self.requested_device_id = restore.get("requested_device_id")
-        self.current_driver = restore.get("current_driver")
-        self.current_device_id = restore.get("current_device_id")
-        self._apply_driver_spectrum_policy(self.current_driver)
-        self.output_state = restore.get("output_state", "idle")
-        self.output_error = restore.get("output_error")
-        self._output_switch_restore = None
+        with self._rust._call_lock:
+            restore = getattr(self, "_output_switch_restore", None)
+            if restore is None:
+                return False
+            self.requested_driver = restore.get("requested_driver")
+            self.requested_device_id = restore.get("requested_device_id")
+            self.current_driver = restore.get("current_driver")
+            self.current_device_id = restore.get("current_device_id")
+            self.output_state = restore.get("output_state", "idle")
+            self.output_error = restore.get("output_error")
+            self._output_switch_restore = None
+        self._apply_driver_spectrum_policy(restore.get("current_driver"))
         return True
 
     def _clear_pending_seek_state(self):
@@ -2110,9 +2646,23 @@ class RustAudioPlayerAdapter:
         when bit-perfect is enabled without exclusive mode on PipeWire,
         request server clock rate to follow source sample-rate before playback.
         """
-        self._pipewire_rate_blocked = False
         try:
-            driver = str(getattr(self, "current_driver", "") or "")
+            owner = _FD02_URI_OWNER.get()
+            core = owner[0] if owner is not None else self._rust
+
+            def preparation_current():
+                return (
+                    owner is None
+                    or self._fd02_preparation_current(core, owner[1])
+                )
+            with core._call_lock:
+                if (self._rust is not core or core._closed
+                        or not preparation_current()
+                        or getattr(core, "_output_route_uncertain", False)):
+                    return False
+                self._pipewire_rate_blocked = False
+                driver = str(getattr(self, "current_driver", "") or "")
+                expected = (core._completion_cut, core._pipewire_clock_serial)
             if driver != "PipeWire":
                 logger.info("Rust transport: pre-adjust skipped (driver=%s)", driver or "unknown")
                 return True
@@ -2124,6 +2674,12 @@ class RustAudioPlayerAdapter:
                 return True
             if self._discoverer is None:
                 return True
+            def current():
+                return (self._rust is core and not core._closed
+                        and preparation_current()
+                        and not getattr(core, "_output_route_uncertain", False)
+                        and expected == (core._completion_cut, core._pipewire_clock_serial))
+
             target_rate = 0
             info = self._discoverer.discover_uri(uri)
             audio_streams = info.get_audio_streams() if info else []
@@ -2137,50 +2693,59 @@ class RustAudioPlayerAdapter:
                         src_depth = int(get_depth() or 0)
                 except Exception:
                     src_depth = 0
-                try:
-                    sinfo = dict(getattr(self, "stream_info", {}) or {})
-                    changed = False
-                    if target_rate > 0 and int(sinfo.get("source_rate", 0) or 0) != target_rate:
-                        sinfo["source_rate"] = target_rate
-                        changed = True
-                    if src_depth > 0 and int(sinfo.get("source_depth", 0) or 0) != src_depth:
-                        sinfo["source_depth"] = src_depth
-                        changed = True
-                    if target_rate > 0:
-                        # Keep base fields as source metadata (UI compatibility).
-                        if int(sinfo.get("rate", 0) or 0) != target_rate:
-                            sinfo["rate"] = target_rate
+                with core._call_lock:
+                    if not current():
+                        return False
+                    try:
+                        sinfo = dict(getattr(self, "stream_info", {}) or {})
+                        changed = False
+                        if target_rate > 0 and int(sinfo.get("source_rate", 0) or 0) != target_rate:
+                            sinfo["source_rate"] = target_rate
                             changed = True
-                    if src_depth > 0:
-                        if int(sinfo.get("depth", 0) or 0) != src_depth:
-                            sinfo["depth"] = src_depth
+                        if src_depth > 0 and int(sinfo.get("source_depth", 0) or 0) != src_depth:
+                            sinfo["source_depth"] = src_depth
                             changed = True
-                    if target_rate > 0 and src_depth > 0:
-                        src_fmt = f"{(target_rate / 1000.0):g}kHz | {src_depth}-bit"
-                        if sinfo.get("source_fmt_str") != src_fmt:
-                            sinfo["source_fmt_str"] = src_fmt
-                            changed = True
-                        if sinfo.get("fmt_str") != src_fmt:
-                            sinfo["fmt_str"] = src_fmt
-                            changed = True
-                    if changed:
-                        self.stream_info = sinfo
-                        cb = getattr(self, "_on_tag_callback", None)
-                        if callable(cb):
-                            try:
-                                GLib.idle_add(cb, self.stream_info)
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
+                        if target_rate > 0:
+                            # Keep base fields as source metadata (UI compatibility).
+                            if int(sinfo.get("rate", 0) or 0) != target_rate:
+                                sinfo["rate"] = target_rate
+                                changed = True
+                        if src_depth > 0:
+                            if int(sinfo.get("depth", 0) or 0) != src_depth:
+                                sinfo["depth"] = src_depth
+                                changed = True
+                        if target_rate > 0 and src_depth > 0:
+                            src_fmt = f"{(target_rate / 1000.0):g}kHz | {src_depth}-bit"
+                            if sinfo.get("source_fmt_str") != src_fmt:
+                                sinfo["source_fmt_str"] = src_fmt
+                                changed = True
+                            if sinfo.get("fmt_str") != src_fmt:
+                                sinfo["fmt_str"] = src_fmt
+                                changed = True
+                        if changed:
+                            self.stream_info = sinfo
+                            cb = getattr(self, "_on_tag_callback", None)
+                            if callable(cb):
+                                try:
+                                    GLib.idle_add(cb, self.stream_info)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
             if target_rate > 0:
                 allow_csv = "44100,48000,88200,96000,176400,192000"
                 allow_required = {44100, 48000, 88200, 96000, 176400, 192000}
-                rc_clear = self._rust.set_pipewire_clock_rate(0)
+                with core._call_lock:
+                    if not current():
+                        return False
+                    rc_clear = core.set_pipewire_clock_rate(0)
+                    expected = (core._completion_cut, core._pipewire_clock_serial)
+                    self._pw_release_stamp = None
+                    self._pw_target_rate_hz = 0
+                    rc_allow = core.set_pipewire_allowed_rates(allow_csv)
                 logger.info("Rust transport: PipeWire clock.force-rate clear via C API rc=%s", rc_clear)
                 if rc_clear != 0:
                     logger.warning("Rust transport: PipeWire clock.force-rate clear failed rc=%s", rc_clear)
-                rc_allow = self._rust.set_pipewire_allowed_rates(allow_csv)
                 if rc_allow != 0:
                     logger.warning("Rust transport: PipeWire clock.allowed-rates set failed rc=%s", rc_allow)
                 else:
@@ -2188,26 +2753,32 @@ class RustAudioPlayerAdapter:
                 meta_allow, allow_ok = self._wait_pipewire_metadata(
                     lambda m: allow_required.issubset(self._parse_allowed_rates(m.get("allowed_rates_raw"))),
                     timeout_s=1.2,
-                    interval_s=0.06,
+                    interval_s=0.06, core=core,
                 )
                 allowed_now = self._parse_allowed_rates(meta_allow.get("allowed_rates_raw"))
-                if not allow_required.issubset(allowed_now):
+                allowed_applied = allow_required.issubset(allowed_now)
+                with core._call_lock:
+                    if not current():
+                        return False
+                    self._pw_allowed_rates_applied = allowed_applied
+                    rc = core.set_pipewire_clock_rate(target_rate)
+                    expected = (core._completion_cut, core._pipewire_clock_serial)
+                    if rc == 0:
+                        self._pw_target_rate_hz = target_rate
+                        self._pw_last_enforce_ts = time.monotonic()
+                        self._pw_retry_backoff_s = 0.0
+                if not allowed_applied:
                     logger.warning(
                         "PipeWire allowed-rates mismatch after C API write: got=%s",
                         meta_allow.get("allowed_rates_raw", "unknown"),
                     )
-                self._pw_allowed_rates_applied = allow_required.issubset(allowed_now)
                 logger.info(
                     "PipeWire allowed-rates verify: ok=%s values=%s waited=%s",
-                    self._pw_allowed_rates_applied,
+                    allowed_applied,
                     meta_allow.get("allowed_rates_raw", "unknown"),
                     allow_ok,
                 )
-                self._pw_target_rate_hz = target_rate
-                rc = self._rust.set_pipewire_clock_rate(target_rate)
                 if rc == 0:
-                    self._pw_last_enforce_ts = time.monotonic()
-                    self._pw_retry_backoff_s = 0.0
                     logger.info("Rust transport: PipeWire clock.force-rate set via C API: %s", target_rate)
                     # Verify effective settings via Rust C API runtime snapshot.
                     # Metadata updates can lag slightly under load, so retry C API
@@ -2219,12 +2790,16 @@ class RustAudioPlayerAdapter:
                         meta, force_ok = self._wait_pipewire_metadata(
                             lambda m: int(m.get("force_rate", 0) or 0) == int(target_rate),
                             timeout_s=1.0 if attempt == 1 else 0.6,
-                            interval_s=0.06,
+                            interval_s=0.06, core=core,
                         )
-                        effective = int(meta.get("force_rate", 0) or 0)
-                        if effective == int(target_rate):
-                            break
-                        rc_retry = self._rust.set_pipewire_clock_rate(target_rate)
+                        effective = meta.get("force_rate")
+                        with core._call_lock:
+                            if not current():
+                                return False
+                            if effective == target_rate:
+                                break
+                            rc_retry = core.set_pipewire_clock_rate(target_rate)
+                            expected = (core._completion_cut, core._pipewire_clock_serial)
                         logger.warning(
                             "PipeWire force-rate not visible yet (attempt=%s/5 want=%s got=%s), retry C API rc=%s",
                             attempt,
@@ -2234,12 +2809,15 @@ class RustAudioPlayerAdapter:
                         )
                         time.sleep(0.08)
                     if effective != int(target_rate):
-                        self._pipewire_rate_blocked = True
-                        self.output_state = "error"
-                        self.output_error = (
-                            f"PipeWire sample-rate is locked at {effective} Hz, requested {int(target_rate)} Hz. "
-                            "Stop other audio apps and retry."
-                        )
+                        with core._call_lock:
+                            if not current():
+                                return False
+                            self._pipewire_rate_blocked = True
+                            self.output_state = "error"
+                            self.output_error = (
+                                f"PipeWire sample-rate is locked at {effective} Hz, requested {int(target_rate)} Hz. "
+                                "Stop other audio apps and retry."
+                            )
                         logger.error(
                             "Rust transport: blocking playback due to PipeWire rate mismatch (effective=%s target=%s)",
                             effective,
@@ -2256,7 +2834,10 @@ class RustAudioPlayerAdapter:
                     # Force renegotiation of sink/graph so new clock target can take effect
                     # before playback starts.
                     try:
-                        cur_driver, cur_device = self._effective_output_selection()
+                        with core._call_lock:
+                            if not current():
+                                return False
+                            cur_driver, cur_device = self._effective_output_selection()
                         cur_driver = str(cur_driver or "")
                         if cur_driver == "PipeWire":
                             if not self._native_output_claim_allowed(
@@ -2272,13 +2853,29 @@ class RustAudioPlayerAdapter:
                             target_buffer = int(getattr(self, "alsa_buffer_time", 100000) or 100000)
                             target_latency = int(getattr(self, "alsa_latency_time", 10000) or 10000)
                             exclusive = bool(getattr(self, "exclusive_lock_mode", False))
-                            rc_rebind = self._rust.set_output(
-                                cur_driver,
-                                cur_device,
-                                buffer_us=target_buffer,
-                                latency_us=target_latency,
-                                exclusive=exclusive,
-                            )
+                            # The permission callback above may admit other work.
+                            # Hold Engine serialization from the last check through rebind.
+                            with core._call_lock:
+                                if (not current()
+                                        or self._effective_output_selection() != (cur_driver, cur_device)):
+                                    return False
+                                rc_rebind = core.set_output(
+                                    cur_driver,
+                                    cur_device,
+                                    buffer_us=target_buffer,
+                                    latency_us=target_latency,
+                                    exclusive=exclusive,
+                                )
+                                if owner is not None:
+                                    # This is the one intentional transport
+                                    # cut owned by this preparation. No external
+                                    # call can interleave under the call lock.
+                                    core._fd02_uri_preparation = owner[1]
+
+                                if getattr(core, "_output_route_uncertain", False):
+                                    self.output_state = "error"
+                                    self.output_error = "PipeWire output rebind failed; select an output to recover."
+                                    return False
                             logger.info(
                                 "Rust transport: PipeWire sink rebind after rate set rc=%s driver=%s device=%s",
                                 rc_rebind,
@@ -2289,18 +2886,29 @@ class RustAudioPlayerAdapter:
                         logger.debug("Rust transport: PipeWire sink rebind after rate set failed", exc_info=True)
                 else:
                     logger.warning("Rust transport: PipeWire C API clock set failed rc=%s rate=%s", rc, target_rate)
-                    self._pipewire_rate_blocked = True
-                    self.output_state = "error"
-                    self.output_error = (
-                        f"Unable to switch PipeWire sample-rate to {int(target_rate)} Hz. "
-                        "Stop other audio apps and retry."
-                    )
+                    with core._call_lock:
+                        if not current():
+                            return False
+                        self._pipewire_rate_blocked = True
+                        self.output_state = "error"
+                        self.output_error = (
+                            f"Unable to switch PipeWire sample-rate to {int(target_rate)} Hz. "
+                            "Stop other audio apps and retry."
+                        )
                     return False
             else:
-                self._pw_target_rate_hz = 0
+                with core._call_lock:
+                    if not current():
+                        return False
+                    core._pipewire_clock_serial += 1
+                    self._pw_release_stamp = None
+                    self._pw_target_rate_hz = 0
             return True
         except Exception:
             logger.debug("Rust transport: pre-adjust PipeWire rate skipped", exc_info=True)
+            if owner is not None:
+                with core._call_lock:
+                    return preparation_current()
             return True
 
     def set_spectrum_enabled(self, enabled):
@@ -2350,50 +2958,177 @@ class RustAudioPlayerAdapter:
             return "codec"
         return "unknown"
 
-    def _apply_rust_error_policy(self, category, err_text):
+    # FD02: Deferred recovery owns the native transport cut at scheduling
+    # time, not merely the public media epoch or a cached URI.
+    # These helpers are used under the originating core's call lock.
+    def _deferred_recovery_stamp(self, core):
+        return _fd02_notification_stamp(core)
+
+    def _deferred_recovery_current(self, stamp):
+        core = stamp[0]
+        return (
+            self._rust is core
+            and not core._closed
+            and getattr(core, "_fd02_uri_preparation", None) is None
+            and stamp == self._deferred_recovery_stamp(core)
+        )
+
+    def _fd02_error_notification_current(self, origin):
+        if origin is None:
+            return True
+
+        stamp = origin[:4]
+
+        if len(origin) == 4:
+            return self._deferred_recovery_current(stamp)
+
+        if len(origin) != 6:
+            return False
+
+        provenance, attempt_id = origin[4:]
+
+        if provenance == _FD02_NOTIFY_ORDINARY:
+            return self._deferred_recovery_current(stamp)
+
+        if provenance not in (
+            _FD02_NOTIFY_FATAL,
+            _FD02_NOTIFY_INITIALIZATION,
+            _FD02_NOTIFY_OUTPUT_UNAVAILABLE,
+            _FD02_NOTIFY_UNRESOLVED,
+        ):
+            return False
+
+        core = stamp[0]
+
+        # Native attempt ownership is independent of delivery cuts.
+        # This query runs after the native callback has returned.
+        return (
+            self._rust is core
+            and not core._closed
+            and attempt_id != 0
+            and core.get_notification_attempt() == attempt_id
+        )
+
+    def _fd02_error_recovery_allowed(self, origin):
+        if origin is None or len(origin) == 4:
+            return True
+
+        provenance = origin[4]
+
+        if provenance == _FD02_NOTIFY_ORDINARY:
+            return True
+
+        if provenance != _FD02_NOTIFY_FATAL:
+            return False
+
+        core = origin[0]
+
+        return (
+            self._deferred_recovery_current(origin[:4])
+            and bool(getattr(
+                core, "_fd02_recovery_play_allowed", False
+            ))
+            and getattr(
+                self, "_seek_coalesce_target", None
+            ) is None
+        )
+
+    def _ignore_benign_live_radio_error(self, err_text):
         text = str(err_text or "")
         lower = text.lower()
-        if self.is_live_radio_mode() and any(
-            key in lower
-            for key in (
-                "server does not support seeking",
-                "does not accept range",
-                "range http header",
-                "souphttpsrc",
-            )
+        # FD02: Only an explicit non-seekable-operation error is
+        # benign for live Radio. Plugin names and debug text do not
+        # establish that the underlying network failure is harmless.
+        primary = lower.partition(" (")[0].strip().rstrip(".")
+        if self.is_live_radio_mode() and primary in (
+            "server does not support seeking",
+            "server does not accept range http header",
         ):
             logger.info("Adapter live radio non-seekable error ignored: %s", text)
             self.output_error = None
             if bool(getattr(self, "_cached_is_playing", False)):
                 self.output_state = "active"
+            return True
+
+        return False
+
+    def _apply_rust_error_policy(self, category, err_text):
+        text = str(err_text or "")
+        lower = text.lower()
+
+        if self._ignore_benign_live_radio_error(err_text):
             return
+
         if (
             category == "codec"
             and "not-negotiated" in lower
             and bool(getattr(self, "limiter_enabled", False))
-            and not bool(getattr(self, "_limiter_negotiation_retry_pending", False))
         ):
-            self._limiter_negotiation_retry_pending = True
-            self.output_state = "fallback"
-            self.output_error = "Limiter disabled: incompatible with current stream; retrying"
-            uri = str(getattr(self, "_last_loaded_uri", "") or "")
+            core = self._rust
+            with core._call_lock:
+                if self._rust is not core or core._closed:
+                    return
+                pending = getattr(self, "_limiter_negotiation_retry_pending", False)
+                if isinstance(pending, tuple) and self._deferred_recovery_current(pending):
+                    return
+                stamp = self._deferred_recovery_stamp(core)
+                self._limiter_negotiation_retry_pending = stamp
+                self.output_state = "fallback"
+                self.output_error = "Limiter disabled: incompatible with current stream; retrying"
+                uri = str(getattr(self, "_last_loaded_uri", "") or "")
 
-            def _retry_without_limiter():
-                self._limiter_negotiation_retry_pending = False
-                try:
-                    self.set_limiter_enabled(False)
-                except Exception:
-                    logger.debug("Limiter auto-disable after not-negotiated failed", exc_info=True)
-                if not uri:
+                def _retry_without_limiter():
+                    preparation = None
+
+                    try:
+                        with core._call_lock:
+                            if self._limiter_negotiation_retry_pending is not stamp:
+                                return False
+                            if not self._deferred_recovery_current(stamp):
+                                return False
+
+                            try:
+                                self.set_limiter_enabled(False)
+                            except Exception:
+                                logger.debug(
+                                    "Limiter auto-disable after not-negotiated failed",
+                                    exc_info=True,
+                                )
+
+                            if not uri:
+                                return False
+
+                            preparation = self._begin_fd02_uri_preparation()
+
+                        if preparation is None:
+                            return False
+
+                        prep_core, token = preparation
+
+                        # Discovery and metadata waits are deliberately
+                        # outside the native call lock.
+                        installed = self._fd02_set_uri_prepared(
+                            uri, prep_core, token,
+                        )
+
+                        if installed is not None:
+                            self.play(_fd02_expected=installed)
+
+                    except Exception:
+                        logger.debug(
+                            "Retry without limiter failed", exc_info=True,
+                        )
+                    finally:
+                        if preparation is not None:
+                            self._end_fd02_uri_preparation(*preparation)
+
+                        with core._call_lock:
+                            if self._limiter_negotiation_retry_pending is stamp:
+                                self._limiter_negotiation_retry_pending = False
+
                     return False
-                try:
-                    self.set_uri(uri)
-                    self.play()
-                except Exception:
-                    logger.debug("Retry without limiter failed", exc_info=True)
-                return False
 
-            GLib.idle_add(_retry_without_limiter)
+                GLib.idle_add(_retry_without_limiter)
             return
         if category == "device":
             # In exclusive ALSA mode, errors from the sink (clock drift, underruns,
@@ -2409,11 +3144,18 @@ class RustAudioPlayerAdapter:
             # USB Rawlink / other device disconnect: switch to fallback state and
             # schedule the reconnect-recovery flow so the UI can rebind when the
             # device reappears.
-            self.output_state = "fallback"
-            self.output_error = "USB audio device disconnected; switching output"
-            if not self._rust_disconnect_recovering:
-                self._rust_disconnect_recovering = True
-                GLib.idle_add(self._recover_after_disconnect)
+            core = self._rust
+            with core._call_lock:
+                if self._rust is not core or core._closed:
+                    return
+                pending = self._rust_disconnect_recovering
+                if isinstance(pending, tuple) and self._deferred_recovery_current(pending):
+                    return
+                stamp = self._deferred_recovery_stamp(core)
+                self.output_state = "fallback"
+                self.output_error = "USB audio device disconnected; switching output"
+                self._rust_disconnect_recovering = stamp
+                GLib.idle_add(self._recover_after_disconnect, stamp)
             return
         if category == "network":
             self.output_state = "error"
@@ -2432,6 +3174,8 @@ class RustAudioPlayerAdapter:
         self.output_error = str(err_text or "rust-audio-error")
 
     def _mark_transport_error(self, op, rc):
+        with self._rust._call_lock:
+            self._tm_error_serial += 1
         self.output_state = "error"
         detail = ""
         try:
@@ -3055,16 +3799,74 @@ class RustAudioPlayerAdapter:
     def get_drivers(self):
         return ["Auto (Default)", "PipeWire", DRIVER_ALSA_AUTO, DRIVER_ALSA_MMAP, DRIVER_USB_RAWLINK]
 
-    def _on_rust_event(self, evt, msg):
+    def _commit_eos_delivery(self):
+        self._cached_is_playing = False
+        self._release_pipewire_clock_override(reason="eos", defer_verification=True)
+
+    def _on_rust_event(self, evt, msg, receipt=None):
         if evt == _RustAudioCore.EVENT_EOS:
-            self._cached_is_playing = False
-            self._release_pipewire_clock_override(reason="eos")
-            if self._on_eos_callback is not None:
-                GLib.idle_add(self._on_eos_callback)
+            if receipt is None or msg != f"eos:epoch:{receipt.epoch}":
+                logger.warning("EOS without native provenance ignored")
+                return
+            logger.info("Native EOS event accepted by Python adapter: epoch=%s", receipt.epoch)
+
+            def _deliver_epoch_eos():
+                with receipt.core._call_lock:
+                    callback = self._on_eos_callback
+                    ticket_required = getattr(self, "_eos_ticket_required", False)
+                    if not receipt.claim(self, "delivery"):
+                        logger.info("Queued native EOS dropped after media change: epoch=%s",
+                                    receipt.epoch)
+                        return False
+                    if not ticket_required:
+                        self._commit_eos_delivery()
+                if callback is not None:
+                    logger.info("Native EOS delivered to application: epoch=%s", receipt.epoch)
+                    previous = getattr(self, "_tm_completion_receipt", None)
+                    self._tm_completion_receipt = receipt
+                    self._tm_verified_eos_media_epoch = receipt.epoch
+                    try:
+                        callback()
+                    finally:
+                        self._tm_completion_receipt = previous
+                        self._tm_verified_eos_media_epoch = previous.epoch if previous else None
+                return False
+
+            GLib.idle_add(_deliver_epoch_eos)
         elif evt == _RustAudioCore.EVENT_ERROR:
+            origin = _FD02_ERROR_ORIGIN.get()
+            core = origin[0] if origin is not None else self._rust
             err_text = str(msg or "rust-audio-error")
-            category = self._classify_rust_error(err_text)
-            self._apply_rust_error_policy(category, err_text)
+
+            with core._call_lock:
+                if not self._fd02_error_notification_current(origin):
+                    # Retain the actual diagnostic, but do not allow a
+                    # retired notification to operate on successor state.
+                    logger.warning(
+                        "Rust audio retired error notification: %s",
+                        err_text,
+                    )
+                    if self._rust is core:
+                        try:
+                            self.event_log.append(
+                                "Rust audio retired error: " + err_text
+                            )
+                            if len(self.event_log) > 50:
+                                self.event_log[:] = self.event_log[-50:]
+                        except Exception:
+                            pass
+                    return
+
+                self._tm_error_serial += 1
+                category = self._classify_rust_error(err_text)
+
+                if self._fd02_error_recovery_allowed(origin):
+                    self._apply_rust_error_policy(category, err_text)
+                elif not self._ignore_benign_live_radio_error(err_text):
+                    # The diagnostic still belongs to the current
+                    # attempt, but cannot authorize transport mutation.
+                    self.output_state = "error"
+                    self.output_error = err_text
             now = time.monotonic()
             same = err_text == self._last_rust_error_msg
             if same and (now - self._last_rust_error_ts) < 1.0:
@@ -3134,23 +3936,30 @@ class RustAudioPlayerAdapter:
             if fields:
                 self._apply_rust_stream_fields(fields)
 
-    def _recover_after_disconnect(self):
-        try:
-            logger.warning("Rust audio disconnected detected")
-            self.event_log.append("Rust audio disconnected: waiting for UI device refresh/rebind")
-            if len(self.event_log) > 50:
-                self.event_log[:] = self.event_log[-50:]
+    def _recover_after_disconnect(self, stamp):
+        core = stamp[0]
+        with core._call_lock:
             try:
-                self._rust.stop()
-            except Exception:
-                pass
-            # Keep current driver selection; UI layer will refresh device list and
-            # rebind to the first available device for that same driver.
-            self.output_state = "fallback"
-            if not self.output_error:
-                self.output_error = "USB audio device disconnected"
-        finally:
-            self._rust_disconnect_recovering = False
+                if self._rust_disconnect_recovering is not stamp:
+                    return False
+                if not self._deferred_recovery_current(stamp):
+                    return False
+                logger.warning("Rust audio disconnected detected")
+                self.event_log.append("Rust audio disconnected: waiting for UI device refresh/rebind")
+                if len(self.event_log) > 50:
+                    self.event_log[:] = self.event_log[-50:]
+                try:
+                    core.stop()
+                except Exception:
+                    pass
+                # Keep current driver selection; UI layer will refresh device
+                # list and rebind to an available device for that same driver.
+                self.output_state = "fallback"
+                if not self.output_error:
+                    self.output_error = "USB audio device disconnected"
+            finally:
+                if self._rust_disconnect_recovering is stamp:
+                    self._rust_disconnect_recovering = False
         return False
 
     def _refresh_rust_cache(self, force=False):
@@ -3576,11 +4385,75 @@ class RustAudioPlayerAdapter:
         self._pending_source_depth = int(bit_depth or 0)
         self._pending_source_rate = int(sample_rate or 0)
 
-    def load(self, uri):
+    def _fd02_preparation_current(self, core, token):
+        return (
+            self._rust is core
+            and not core._closed
+            and getattr(core, "_fd02_uri_preparation", None) is token
+        )
+
+    def _fd02_prepare_rate(self, uri, core, token):
+        with core._call_lock:
+            if not self._fd02_preparation_current(core, token):
+                return False
+
+        context = _FD02_URI_OWNER.set((core, token))
+
         try:
-            self._last_loaded_uri = str(uri or "")
-        except Exception:
-            self._last_loaded_uri = ""
+            return self._maybe_pre_adjust_pipewire_rate(uri)
+        finally:
+            _FD02_URI_OWNER.reset(context)
+
+    def _begin_fd02_uri_preparation(self):
+        core = self._rust
+
+        with core._call_lock:
+            if self._rust is not core or core._closed:
+                return None
+
+            token = object()
+
+            core._fd02_recovery_generation = (
+                getattr(core, "_fd02_recovery_generation", 0) + 1
+            )
+
+            core._fd02_uri_preparation = token
+
+            self._limiter_negotiation_retry_pending = False
+            self._rust_disconnect_recovering = False
+
+            return core, token
+
+    def _end_fd02_uri_preparation(self, core, token):
+        with core._call_lock:
+            if getattr(core, "_fd02_uri_preparation", None) is token:
+                core._fd02_uri_preparation = None
+
+                # Errors enqueued during preparation belong to the
+                # outgoing native transport, not the new URI.
+                core._fd02_recovery_generation += 1
+
+    def load(self, uri):
+        preparation = self._begin_fd02_uri_preparation()
+
+        if preparation is None:
+            return False
+
+        core, token = preparation
+
+        try:
+            return self._fd02_load_prepared(uri, core, token)
+        finally:
+            self._end_fd02_uri_preparation(core, token)
+
+    def _fd02_load_prepared(self, uri, core, token):
+        with core._call_lock:
+            if not self._fd02_preparation_current(core, token):
+                return False
+            try:
+                self._last_loaded_uri = str(uri or "")
+            except Exception:
+                self._last_loaded_uri = ""
         logger.info(
             "RustAdapter.load: transport_active=%s driver=%s device=%s uri=%s",
             bool(self._rust.available),
@@ -3589,47 +4462,69 @@ class RustAudioPlayerAdapter:
             (str(uri or "")[:120] + "...") if len(str(uri or "")) > 120 else str(uri or ""),
         )
         self._reset_rust_visual_sync_state()
-        ok = self._maybe_pre_adjust_pipewire_rate(uri)
+        ok = self._fd02_prepare_rate(uri, core, token)
         if ok is False:
             logger.warning("RustAdapter.load blocked: PipeWire rate pre-adjust failed")
-            return
-        prev = dict(getattr(self, "stream_info", {}) or {})
-        pending_sr = int(getattr(self, "_pending_source_rate", 0) or 0)
-        pending_sd = int(getattr(self, "_pending_source_depth", 0) or 0)
-        self._pending_source_rate = 0
-        self._pending_source_depth = 0
-        self.stream_info = {
-            "codec": "Loading...",
-            "bitrate": 0,
-            "rate": pending_sr or int(prev.get("rate", 0) or 0),
-            "depth": pending_sd or int(prev.get("depth", 0) or 0),
-            "fmt_str": prev.get("fmt_str", ""),
-            "source_rate": pending_sr or 0,
-            "source_depth": pending_sd or 0,
-            "source_fmt_str": "",
-            "output_rate": 0,
-            "output_depth": 0,
-            "output_fmt_str": "",
-        }
-        if callable(getattr(self, "_on_tag_callback", None)):
-            try:
-                GLib.idle_add(self._on_tag_callback, self.stream_info)
-            except Exception:
-                pass
-        rc = self._rust.set_uri(uri)
-        logger.info("RustAdapter.load: rust set_uri rc=%s", rc)
-        if rc != 0:
-            self._mark_transport_error("set_uri", rc)
-        else:
-            self.output_error = None
-            self._cached_pos_s = 0.0
-            self._cached_dur_s = 0.0
-            self._cached_is_playing = False
+            return False
+        with core._call_lock:
+            if not self._fd02_preparation_current(core, token):
+                return False
+            prev = dict(getattr(self, "stream_info", {}) or {})
+            pending_sr = int(getattr(self, "_pending_source_rate", 0) or 0)
+            pending_sd = int(getattr(self, "_pending_source_depth", 0) or 0)
+            self._pending_source_rate = 0
+            self._pending_source_depth = 0
+            self.stream_info = {
+                "codec": "Loading...",
+                "bitrate": 0,
+                "rate": pending_sr or int(prev.get("rate", 0) or 0),
+                "depth": pending_sd or int(prev.get("depth", 0) or 0),
+                "fmt_str": prev.get("fmt_str", ""),
+                "source_rate": pending_sr or 0,
+                "source_depth": pending_sd or 0,
+                "source_fmt_str": "",
+                "output_rate": 0,
+                "output_depth": 0,
+                "output_fmt_str": "",
+            }
+            if callable(getattr(self, "_on_tag_callback", None)):
+                try:
+                    GLib.idle_add(self._on_tag_callback, self.stream_info)
+                except Exception:
+                    pass
+
+            self._end_fd02_uri_preparation(core, token)
+            rc = core.set_uri(uri)
+            logger.info("RustAdapter.load: rust set_uri rc=%s", rc)
+            if rc != 0:
+                self._mark_transport_error("set_uri", rc)
+            else:
+                self.output_error = None
+                self._cached_pos_s = 0.0
+                self._cached_dur_s = 0.0
+                self._cached_is_playing = False
+            return rc == 0
     def set_uri(self, uri):
+        preparation = self._begin_fd02_uri_preparation()
+
+        if preparation is None:
+            return
+
+        core, token = preparation
+
         try:
-            self._last_loaded_uri = str(uri or "")
-        except Exception:
-            self._last_loaded_uri = ""
+            self._fd02_set_uri_prepared(uri, core, token)
+        finally:
+            self._end_fd02_uri_preparation(core, token)
+
+    def _fd02_set_uri_prepared(self, uri, core, token):
+        with core._call_lock:
+            if not self._fd02_preparation_current(core, token):
+                return None
+            try:
+                self._last_loaded_uri = str(uri or "")
+            except Exception:
+                self._last_loaded_uri = ""
         logger.info(
             "RustAdapter.set_uri: transport_active=%s driver=%s device=%s uri=%s",
             bool(self._rust.available),
@@ -3638,67 +4533,106 @@ class RustAudioPlayerAdapter:
             (str(uri or "")[:120] + "...") if len(str(uri or "")) > 120 else str(uri or ""),
         )
         self._reset_rust_visual_sync_state()
-        ok = self._maybe_pre_adjust_pipewire_rate(uri)
+        ok = self._fd02_prepare_rate(uri, core, token)
         if ok is False:
             logger.warning("RustAdapter.set_uri blocked: PipeWire rate pre-adjust failed")
             return
-        prev = dict(getattr(self, "stream_info", {}) or {})
-        self.stream_info = {
-            "codec": "Loading...",
-            "bitrate": 0,
-            "rate": int(prev.get("rate", 0) or 0),
-            "depth": int(prev.get("depth", 0) or 0),
-            "fmt_str": prev.get("fmt_str", ""),
-            "source_rate": int(prev.get("source_rate", 0) or 0),
-            "source_depth": int(prev.get("source_depth", 0) or 0),
-            "source_fmt_str": prev.get("source_fmt_str", ""),
-            "output_rate": 0,
-            "output_depth": 0,
-            "output_fmt_str": "",
-        }
-        if callable(getattr(self, "_on_tag_callback", None)):
-            try:
-                GLib.idle_add(self._on_tag_callback, self.stream_info)
-            except Exception:
-                pass
-        rc = self._rust.set_uri(uri)
-        logger.info("RustAdapter.set_uri: rust set_uri rc=%s", rc)
-        if rc != 0:
-            self._mark_transport_error("set_uri", rc)
-        else:
-            self.output_error = None
-            self._cached_pos_s = 0.0
-            self._cached_dur_s = 0.0
-            self._cached_is_playing = False
-    def play(self):
+        with core._call_lock:
+            if not self._fd02_preparation_current(core, token):
+                return None
+            prev = dict(getattr(self, "stream_info", {}) or {})
+            self.stream_info = {
+                "codec": "Loading...",
+                "bitrate": 0,
+                "rate": int(prev.get("rate", 0) or 0),
+                "depth": int(prev.get("depth", 0) or 0),
+                "fmt_str": prev.get("fmt_str", ""),
+                "source_rate": int(prev.get("source_rate", 0) or 0),
+                "source_depth": int(prev.get("source_depth", 0) or 0),
+                "source_fmt_str": prev.get("source_fmt_str", ""),
+                "output_rate": 0,
+                "output_depth": 0,
+                "output_fmt_str": "",
+            }
+            if callable(getattr(self, "_on_tag_callback", None)):
+                try:
+                    GLib.idle_add(self._on_tag_callback, self.stream_info)
+                except Exception:
+                    pass
+
+            self._end_fd02_uri_preparation(core, token)
+            rc = core.set_uri(uri)
+            logger.info("RustAdapter.set_uri: rust set_uri rc=%s", rc)
+            if rc != 0:
+                self._mark_transport_error("set_uri", rc)
+            else:
+                self.output_error = None
+                self._cached_pos_s = 0.0
+                self._cached_dur_s = 0.0
+                self._cached_is_playing = False
+            return (
+                self._deferred_recovery_stamp(core)
+                if rc == 0 else None
+            )
+    def play(self, *, _fd02_expected=None):
+        if _fd02_expected is not None:
+            with _fd02_expected[0]._call_lock:
+                if not self._deferred_recovery_current(_fd02_expected):
+                    return False
+
         if not self._native_audio_operation_allowed(
             "playback_start",
             source="play",
         ):
             logger.warning("RustAdapter native playback blocked: source=play")
-            return
+            return False
         self._reset_rust_visual_sync_state()
         if bool(getattr(self, "_pipewire_rate_blocked", False)):
+            if _fd02_expected is not None:
+                # Recovery has just completed URI preparation.
+                # Do not begin a second unowned preparation.
+                return False
             try:
                 logger.warning("RustAdapter.play: retrying PipeWire rate recovery from blocked state")
                 self._release_pipewire_clock_override(reason="play-retry")
                 uri = str(getattr(self, "_last_loaded_uri", "") or "")
                 if not uri:
                     logger.warning("RustAdapter.play blocked: no cached URI to retry PipeWire pre-adjust")
-                    return
+                    return False
                 ok = self._maybe_pre_adjust_pipewire_rate(uri)
                 if ok is False or bool(getattr(self, "_pipewire_rate_blocked", False)):
                     logger.warning("RustAdapter.play blocked: unresolved PipeWire sample-rate mismatch (retry failed)")
-                    return
+                    return False
             except Exception:
                 logger.debug("RustAdapter.play: PipeWire retry path failed", exc_info=True)
-                return
+                return False
         if not self._native_audio_operation_allowed(
             "playback_start",
             source="play-rust-call",
         ):
             logger.warning("RustAdapter native playback blocked: source=play-rust-call")
-            return
+            return False
+        if _fd02_expected is not None:
+            core = _fd02_expected[0]
+
+            with core._call_lock:
+                if not self._deferred_recovery_current(_fd02_expected):
+                    return False
+                rc = core.play()
+                if rc != 0:
+                    self._mark_transport_error("play", rc)
+                else:
+                    self.output_state = "active"
+                    self.output_error = None
+                    self._cached_is_playing = True
+                    self._rust_last_play_ts = time.monotonic()
+
+            if rc == 0:
+                self._refresh_rust_cache(force=True)
+                self._retune_idle_timers()
+
+            return rc == 0
+
         rc = self._rust.play()
         logger.info(
             "RustAdapter.play: rust play rc=%s driver=%s device=%s",
@@ -3715,6 +4649,7 @@ class RustAudioPlayerAdapter:
             self._rust_last_play_ts = time.monotonic()
             self._refresh_rust_cache(force=True)
             self._retune_idle_timers()
+        return rc == 0
     def pause(self):
         rc = self._rust.pause()
         logger.info("RustAdapter.pause: rust pause rc=%s", rc)
@@ -3726,7 +4661,7 @@ class RustAudioPlayerAdapter:
             self._release_pipewire_clock_override(reason="pause")
             self._refresh_rust_cache(force=True)
             self._retune_idle_timers()
-    def stop(self):
+    def stop(self, *, _from_eos=False):
         self._reset_rust_visual_sync_state()
         rc = self._rust.stop()
         logger.info("RustAdapter.stop: rust stop rc=%s", rc)
@@ -3736,10 +4671,20 @@ class RustAudioPlayerAdapter:
             self.output_error = None
             self._cached_is_playing = False
             self._cached_pos_s = 0.0
-            self._release_pipewire_clock_override(reason="stop")
+            self._release_pipewire_clock_override(
+                reason="stop", defer_verification=_from_eos
+            )
             self._refresh_rust_cache(force=True)
             self._retune_idle_timers()
+        if _from_eos:
+            return rc == 0
     def seek(self, position_seconds):
+        with self._rust._call_lock:
+            self._tm_seek_serial += 1
+            self._rust._fd02_uri_preparation = None
+            self._rust._fd02_recovery_generation = (
+                getattr(self._rust, "_fd02_recovery_generation", 0) + 1
+            )
         if self.is_live_radio_mode():
             logger.info("Adapter seek skipped: live radio")
             self._clear_pending_seek_state()
@@ -3830,17 +4775,14 @@ class RustAudioPlayerAdapter:
             req_device,
             "set-output",
         ):
-            should_restore = True
             lock = getattr(self, "_output_switch_lock", None)
-            if lock is not None:
-                with lock:
-                    should_restore = not bool(
-                        getattr(self, "_output_switch_inflight", False)
-                    )
-                    if should_restore:
-                        self._output_switch_pending = None
-            if should_restore:
+            if lock is None:
                 self._restore_output_switch_state()
+            else:
+                with lock:
+                    if not self._output_switch_inflight:
+                        self._output_switch_pending = None
+                        self._restore_output_switch_state()
             logger.warning(
                 "RustAdapter native output claim blocked: source=set-output"
             )
@@ -3850,6 +4792,7 @@ class RustAudioPlayerAdapter:
         with self._output_switch_lock:
             if (
                 self._last_output_switch_sig == req_sig
+                and not getattr(self._rust, "_output_route_uncertain", False)
                 and (now - float(self._last_output_switch_ts or 0.0)) < 0.8
             ):
                 return True
@@ -3901,19 +4844,19 @@ class RustAudioPlayerAdapter:
                 "source=apply-output-switch"
             )
             return False
-        restore = getattr(self, "_output_switch_restore", None)
-        if restore is None:
-            restore = {
-                "requested_driver": getattr(self, "requested_driver", None),
-                "requested_device_id": getattr(self, "requested_device_id", None),
-                "current_driver": getattr(self, "current_driver", None),
-                "current_device_id": getattr(self, "current_device_id", None),
-                "output_state": getattr(self, "output_state", "idle"),
-                "output_error": getattr(self, "output_error", None),
-            }
-            self._output_switch_restore = restore
-        self.requested_driver = driver
-        self.requested_device_id = resolved_device_id
+        core = self._rust
+        with core._call_lock:
+            if getattr(self, "_output_switch_restore", None) is None:
+                self._output_switch_restore = {
+                    "requested_driver": getattr(self, "requested_driver", None),
+                    "requested_device_id": getattr(self, "requested_device_id", None),
+                    "current_driver": getattr(self, "current_driver", None),
+                    "current_device_id": getattr(self, "current_device_id", None),
+                    "output_state": getattr(self, "output_state", "idle"),
+                    "output_error": getattr(self, "output_error", None),
+                }
+            self.requested_driver = driver
+            self.requested_device_id = resolved_device_id
         self._alsa_container_adapter_active = False
         self._alsa_container_adapter_format = ""
         self._alsa_container_adapter_diag_sig = ""
@@ -3940,7 +4883,8 @@ class RustAudioPlayerAdapter:
                         str(new_target or "default"),
                     )
                     resolved_device_id = new_target
-                    self.requested_device_id = resolved_device_id
+                    with core._call_lock:
+                        self.requested_device_id = resolved_device_id
         target_buffer = int(getattr(self, "alsa_buffer_time", 100000) or 100000)
         target_latency = int(getattr(self, "alsa_latency_time", 10000) or 10000)
         exclusive = bool(getattr(self, "exclusive_lock_mode", False))
@@ -3963,22 +4907,28 @@ class RustAudioPlayerAdapter:
         except Exception:
             logger.debug("Rust preferred output format update skipped", exc_info=True)
 
-        rc = self._rust.set_output(
-            driver,
-            resolved_device_id,
-            buffer_us=target_buffer,
-            latency_us=target_latency,
-            exclusive=exclusive,
-        )
+        with core._call_lock:
+            rc = core.set_output(
+                driver,
+                resolved_device_id,
+                buffer_us=target_buffer,
+                latency_us=target_latency,
+                exclusive=exclusive,
+            )
+            if rc == 0:
+                self.current_driver = driver
+                self.current_device_id = resolved_device_id
+                self.output_state = "active"
+                self.output_error = None
+                self._output_switch_restore = None
+            elif getattr(core, "_output_route_uncertain", False):
+                self.output_state = "error"
+                self.output_error = "Output route unavailable after failed switch."
+                self._output_switch_restore = None
         if rc == 0:
             if str(driver or "") == "PipeWire":
                 logger.info("PipeWire switch applied by Rust: target=%s", str(resolved_device_id or "default"))
-            self.current_driver = driver
-            self.current_device_id = resolved_device_id
             self._apply_driver_spectrum_policy(driver)
-            self.output_state = "active"
-            self.output_error = None
-            self._output_switch_restore = None
             return True
 
         detail = ""

@@ -71,7 +71,8 @@ def test_q10b_next_previous_share_generation_bound_lifecycle():
 def test_q10b_eos_marks_before_stop_and_uses_same_pending_contract():
     block = py_block("install_eos_hook")
     mark = block.index("_prepare_qobuz_replacement_pending(")
-    stop = block.index("player.stop()", mark)
+    assert "player.stop(_from_eos=True)" in block
+    stop = block.index("stop_for_qobuz()", mark)
     invalidate = block.index("_invalidate_qobuz_playback(", stop)
     assert mark < stop < invalidate
     assert "qobuz_eos_replacement_request is not None" in block
@@ -87,15 +88,155 @@ def test_q10b_matching_success_arms_hardware_commit_and_failures_clear():
     assert block.count("target_queue_id=replacement_target_queue_id") >= 5
 
 
-def test_q10b_stale_generation_cannot_clear_newer_pending_state():
+def test_q10b_stale_generation_cannot_clear_newer_pending_state(monkeypatch):
+    import ast
+    import logging
+    import threading
+    from types import SimpleNamespace
+    import importlib.util
+    import sys
+    # Load the real Qobuz module without executing the unrelated TIDAL
+    # package initializer. Scope its canonical import name to this test.
+    spec = importlib.util.spec_from_file_location(
+        "backend.qobuz_stream", ROOT / "src/backend/qobuz_stream.py"
+    )
+    assert spec is not None and spec.loader is not None
+    qobuz_stream = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "backend.qobuz_stream", qobuz_stream)
+    spec.loader.exec_module(qobuz_stream)
+    from time_machine_coordinator import Origin, PlaybackCoordinator, PlaybackTicket
+
     block = py_block("_clear_qobuz_replacement_pending")
     assert 'int(state.get("generation") or -1) != int(generation)' in block
-    complete = py_block("_complete_qobuz_test_play")
-    first_generation_check = complete.index("if not _qobuz_stream_resolution_matches(")
-    first_clear = complete.index("_clear_qobuz_replacement_pending(")
-    assert first_generation_check < first_clear
-    prefix = complete[first_generation_check:first_clear]
-    assert "return False" in prefix
+    complete = ast.parse(py_block("_complete_qobuz_test_play")).body[0]
+    gate = next(
+        node for node in complete.body
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test).startswith("not _qobuz_stream_resolution_matches(")
+    )
+    assert isinstance(gate.body[-1], ast.Return) and ast.unparse(gate.body[-1].value) == "False"
+    legacy = scoped = 0
+    for call in ast.walk(complete):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            continue
+        if call.func.id != "_clear_qobuz_replacement_pending":
+            continue
+        keys = {arg.arg: ast.unparse(arg.value) for arg in call.keywords}
+        assert keys.get("generation") == "token"
+        if call.lineno < gate.lineno:
+            assert keys == {"request_id": "request", "generation": "token"}
+            scoped += 1
+        else:
+            assert keys.get("target_queue_id") == "replacement_target_queue_id"
+            legacy += 1
+    assert (scoped, legacy) == (1, 7)
+
+    functions = (
+        "_complete_qobuz_test_play", "_clear_qobuz_replacement_pending",
+        "_tm_qobuz_queue_ticket_current", "_qobuz_queue_context_matches",
+        "_qobuz_stream_resolution_matches", "_arm_qobuz_replacement_hardware_commit",
+        "_arm_qobuz_hardware_clock_commit", "_clear_qobuz_hardware_clock_pending",
+    )
+    nodes = [ast.parse(py_block(name)).body[0] for name in functions]
+
+    def run_completion(pair, *, stale=False, scoped=True, cut_at_dac=False, refuse=None):
+        recording, request = "qobuz:23", 71
+        coordinator = PlaybackCoordinator()
+        ticket = coordinator.begin_normal(recording)
+        stream = qobuz_stream.QobuzPlaybackGeneration()
+        token = stream.begin(("23", 27))
+        lock = threading.RLock()
+        effects = []
+
+        class Reservation(dict):
+            def get(self, key, default=None):
+                assert lock._is_owned()
+                return super().get(key, default)
+
+        pending = None if pair is None else Reservation(
+            request_id=pair[0], generation=pair[1], target_queue_id=recording, armed=False,
+        )
+        context = dict(queue_id=recording, queue_index=0, _tm_ticket=ticket,
+                       _tm_generation_required=True, _queue_committed=True)
+        if scoped:
+            context["_qobuz_eos_request"] = request
+        if stale:
+            coordinator.begin_other(Origin.DIRECT, "local:new")
+
+        def require_output(reason):
+            if cut_at_dac:
+                coordinator.begin_other(Origin.DIRECT, "local:new")
+
+        def transport(operation):
+            effects.append(operation)
+            return operation != refuse
+
+        def publish(resource):
+            effects.append("publish")
+            return "fixture:23"
+
+        player = SimpleNamespace(load=lambda uri: transport("load"), play=lambda: transport("play"))
+        resource = SimpleNamespace(invalidate=lambda: effects.append("retire"))
+        server = SimpleNamespace(publish=publish, port=0)
+        monkeypatch.setattr(qobuz_stream, "QobuzVirtualFlacResource", lambda *args: resource)
+        namespace = dict(
+            logger=logging.getLogger(__name__), PlaybackTicket=PlaybackTicket, Origin=Origin,
+            _TM_COORDINATOR=coordinator, _QOBUZ_PLAYBACK_BRIDGE_LOCK=threading.RLock(),
+            _QOBUZ_PLAYBACK_GENERATION_GATE=stream, _QOBUZ_REPLACEMENT_LOCK=lock,
+            _QOBUZ_REPLACEMENT_PENDING=pending, _QOBUZ_HARDWARE_CLOCK_LOCK=threading.Lock(),
+            _QOBUZ_HARDWARE_CLOCK_PENDING=None, _QUEUE_LOCK=threading.Lock(),
+            PLAY_QUEUE=[recording], QUEUE_INDEX=0, RADIO_MODE=False, CURRENT_CONTEXT={},
+            CURRENT_STREAM_INFO={}, APP_INSTANCE=SimpleNamespace(player=player, qobuz_backend=object()),
+            _qobuz_bridge_components=lambda **kw: (stream, server),
+            _require_audio_output_for_playback=require_output,
+            time=SimpleNamespace(monotonic=lambda: 1),
+        )
+        for name in (
+            "_invalidate_tidal_stream_resolution", "_disarm_queue_auto_advance",
+            "_clear_local_playback_context", "cancel_scrobble", "_set_player_live_radio_mode",
+            "_cancel_idle_release", "_arm_active_queue_auto_advance",
+        ):
+            namespace[name] = lambda *args: None
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / "src/main_headless.py"), "exec"),
+             namespace)
+        delivery = SimpleNamespace(sample_rate=48000, bit_depth=24, channels=2, total_samples=48000)
+
+        def complete_once():
+            assert namespace["_complete_qobuz_test_play"](
+                token, 23, 27, delivery, None, _audio_ready=True,
+                _queue_context=context, _replacement_request=request,
+            ) is False
+
+        complete_once()
+        return namespace["_QOBUZ_REPLACEMENT_PENDING"], pending, effects, namespace, complete_once
+
+    for pair in (None, (72, 2), (71, 2), (72, 1), (71, None)):
+        remaining, original, effects, _, _ = run_completion(pair, stale=True)
+        assert remaining is original and not effects, pair
+    remaining, _, effects, _, _ = run_completion((71, 1), stale=True)
+    assert remaining is None and not effects
+    remaining, original, effects, _, _ = run_completion((71, 1), stale=True, scoped=False)
+    assert remaining is original and not effects
+    remaining, _, effects, _, _ = run_completion((71, 1), cut_at_dac=True)
+    assert remaining is None and not effects
+
+    for refusal, expected in (
+        ("load", ["publish", "load", "retire"]),
+        ("play", ["publish", "load", "play", "retire"]),
+    ):
+        remaining, _, effects, namespace, _ = run_completion((71, 1), refuse=refusal)
+        assert remaining is None and effects == expected
+        assert namespace["_QOBUZ_HARDWARE_CLOCK_PENDING"] is None
+
+    for scoped in (False, True):
+        remaining, original, effects, namespace, repeat = run_completion((71, 1), scoped=scoped)
+        assert remaining is original and original["armed"]
+        assert effects == ["publish", "load", "play"]
+        assert namespace["_TM_COORDINATOR"].snapshot()["phase"] == "playing"
+        repeat()
+        assert namespace["_QOBUZ_REPLACEMENT_PENDING"] is original
+        assert effects == ["publish", "load", "play"]
+
 
 
 def test_q10b_true_idle_invalidations_clear_pending_normally():
@@ -189,11 +330,13 @@ def test_q10b_queue_jump_preserves_q5_call_shape_and_infers_target():
     )
     route = MAIN[route_start:route_end]
 
-    assert 'QUEUE_INDEX = idx' in route
-    assert '_cancel_qobuz_for_queue_transition("queue-jump")' in route
-    assert route.index("QUEUE_INDEX = idx") < route.index(
+    selection = py_block("_admit_manual_queue_selection_locked")
+    assert selection.index("begin_normal(") < selection.index("QUEUE_INDEX = index")
+    assert route.index("_admit_manual_queue_selection_locked(idx)") < route.index(
         '_cancel_qobuz_for_queue_transition("queue-jump")'
     )
+    assert '_TM_COORDINATOR.apply_normal_collection_action(' in route
+    assert "play_queue_index(idx, _tm_ticket=ticket)" in route
 
     cancel = py_block("_cancel_qobuz_for_queue_transition")
 
@@ -244,6 +387,7 @@ def test_q10b_pending_is_armed_and_clears_only_after_hardware_commit():
     assert 'not state.get("armed")' in commit
     assert "not _qobuz_hardware_playback_committed()" in commit
     assert '"qobuz-replacement-hardware-running"' in commit
+    assert "request_id=request" in commit
     assert "generation=generation" in commit
     assert "target_queue_id=target_queue_id" in commit
 

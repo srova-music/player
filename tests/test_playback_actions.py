@@ -16,7 +16,6 @@ def _make_app():
     app.current_track_list = [1, 2, 3, 4]
     app.current_track_index = 1
     app.shuffle_indices = []
-    app._generate_shuffle_list = lambda: setattr(app, "shuffle_indices", [0, 2, 3])
     return app
 
 
@@ -39,11 +38,27 @@ def test_get_next_index_invalid_current_recovers():
     assert playback_actions.get_next_index(app, 1) == 1
 
 
-def test_get_next_index_shuffle_not_same_track():
+def test_get_next_index_shuffle_not_same_track(monkeypatch):
     app = _make_app()
     app.play_mode = app.MODE_SHUFFLE
     app.current_track_index = 2
-    for _ in range(30):
+
+    def generate_fresh_pool():
+        app.shuffle_indices = [
+            index for index in range(len(app.current_track_list))
+            if index != app.current_track_index
+        ]
+
+    choices = iter([0, 1, 3] * 10)
+
+    def choose(pool):
+        assert pool == [0, 1, 3]
+        return next(choices)
+
+    app._generate_shuffle_list = generate_fresh_pool
+    monkeypatch.setattr(playback_actions, "random", SimpleNamespace(choice=choose))
+    for expected in [0, 1, 3] * 10:
         next_idx = playback_actions.get_next_index(app, 1)
         assert 0 <= next_idx < len(app.current_track_list)
         assert next_idx != app.current_track_index
+        assert next_idx == expected

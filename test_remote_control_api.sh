@@ -6,7 +6,7 @@ API_HOST="${API_HOST:-127.0.0.1}"
 API_PORT="${API_PORT:-18473}"
 API_URL="${API_URL:-http://${API_HOST}:${API_PORT}/rpc}"
 HEALTH_URL="${HEALTH_URL:-http://${API_HOST}:${API_PORT}/health}"
-API_KEY="${API_KEY:-eB8f2-7rpaWaE9nYpGeKHfyKjSpFMT4C3Cyimm8GH8I}"
+: "${API_KEY:?Set API_KEY in the environment before running this test.}"
 
 if ! command -v curl >/dev/null 2>&1; then
   echo "curl is required but was not found." >&2

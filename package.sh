@@ -130,66 +130,21 @@ else
     echo "🧱 Python app bundling: disabled (source mode)"
 fi
 
-# Keep a canonical version file in repo root based on build argument.
-echo "$VERSION" > version.txt
-echo "🧾 Version file updated: version.txt -> $VERSION"
+# Resolve the release identity before changing any metadata.
+# The About parser is the authoritative exact-version parser.
+python3 tools/deb_release_metadata.py date "$VERSION" CHANGELOG.md
 
-sync_flatpak_metainfo_release() {
-    local meta_file="flatpak/com.srova.player.metainfo.xml"
-    if [ ! -f "$meta_file" ]; then
-        return 0
+# Debian metadata is generated only in package staging.
+# Preserve the existing source-metadata workflow for other formats.
+if [[ "$TYPE" != "deb" && "$TYPE" != "all" ]]; then
+    if [ -f "flatpak/com.srova.player.metainfo.xml" ]; then
+        python3 tools/deb_release_metadata.py appstream \
+            "$VERSION" CHANGELOG.md \
+            flatpak/com.srova.player.metainfo.xml \
+            flatpak/com.srova.player.metainfo.xml
     fi
-
-    local release_date
-    release_date="$(
-        python3 - "$VERSION" CHANGELOG.md <<'PY_RELEASE_DATE'
-from pathlib import Path
-import re
-import sys
-
-version = sys.argv[1]
-path = Path(sys.argv[2])
-text = path.read_text(encoding="utf-8", errors="replace")
-
-for line in text.splitlines():
-    if not line.startswith("## "):
-        continue
-    if version not in line:
-        continue
-
-    match = re.search(r"\b(20[0-9]{2}-[0-9]{2}-[0-9]{2})\b", line)
-    if match:
-        print(match.group(1))
-        break
-PY_RELEASE_DATE
-    )"
-    if [ -z "$release_date" ]; then
-        echo "ERROR: release date for $VERSION not found in CHANGELOG.md" >&2
-        return 1
-    fi
-
-    local tmp_file
-    tmp_file="$(mktemp)"
-    awk -v version="$VERSION" -v date="$release_date" '
-        /<releases>/ && !inserted {
-            print
-            print "    <release version=\"" version "\" date=\"" date "\"/>"
-            inserted = 1
-            next
-        }
-        {
-            if (index($0, "<release version=\"" version "\"") > 0) {
-                next
-            }
-            print
-        }
-    ' "$meta_file" > "$tmp_file"
-    mv "$tmp_file" "$meta_file"
-    chmod 0644 "$meta_file"
-    echo "🧾 Flatpak metainfo synced: $VERSION ($release_date)"
-}
-
-sync_flatpak_metainfo_release
+    printf '%s\n' "$VERSION" > version.txt
+fi
 
 # Preflight checks
 for required in src/main.py src/ui src/actions src/viz icons/hicolor; do
@@ -240,64 +195,27 @@ SYSTEM_ICON_DIR="$BUILD_ROOT/usr/share/icons"
 SROVA_NAME="srova"
 SROVA_INSTALL_DIR="$BUILD_ROOT/opt/$SROVA_NAME"
 
-install_srova_headless_rust_audio_core() {
-    # Headless/runtime package fix:
-    # _rust/audio.py loads the native Rust core from /opt/srova/src_rust first.
-    # Ensure the .deb includes that file so it never falls back to legacy
-    # /usr/share/hiresti paths.
-    local script_dir
-    local source_root
-    local rust_audio_so=""
-    local dest_dir
+verify_srova_headless_native_cores() {
+    # The Debian native builder has already produced and
+    # verified both libraries. Never search alternate roots.
+    local relative
 
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    source_root="$(cd "$script_dir/.." && pwd)"
-
-    if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
-        # ARM64 release packages may use only this worktree's Rust output.
-        # Never search parent directories or historical runtime locations.
-        rust_audio_so="$PWD/src_rust/rust_audio_core/target/release/librust_audio_core.so"
-
-        if [ ! -f "$rust_audio_so" ] || [ -L "$rust_audio_so" ]; then
-            echo "ERROR: isolated ARM64 audio-core artifact missing"
-            return 1
-        fi
-
-        if ! readelf -h "$rust_audio_so" |
-            grep -Eq 'Machine:[[:space:]]*AArch64'; then
-            echo "ERROR: ARM64 audio core has incorrect ELF architecture"
-            return 1
-        fi
-    else
-    for cand in \
-        "$PWD/src_rust/rust_audio_core/target/release/librust_audio_core.so" \
-        "$PWD/../src_rust/rust_audio_core/target/release/librust_audio_core.so" \
-        "$script_dir/src_rust/rust_audio_core/target/release/librust_audio_core.so" \
-        "$source_root/src_rust/rust_audio_core/target/release/librust_audio_core.so" \
-        "$PWD/src_rust/librust_audio_core.so" \
-        "$PWD/../src_rust/librust_audio_core.so" \
-        "$script_dir/src_rust/librust_audio_core.so" \
-        "$source_root/src_rust/librust_audio_core.so"
+    for relative in \
+        src_rust/rust_audio_core/target/release/librust_audio_core.so \
+        src_rust/rust_viz_core/target/release/libviz_core.so
     do
-        if [ -f "$cand" ]; then
-            rust_audio_so="$cand"
-            break
+        if [ ! -f "$INSTALL_DIR/$relative" ] || \
+           [ -L "$INSTALL_DIR/$relative" ] || \
+           [ ! -f "$SROVA_INSTALL_DIR/$relative" ] || \
+           [ -L "$SROVA_INSTALL_DIR/$relative" ]; then
+            echo "ERROR: verified native runtime artifact missing" >&2
+            return 1
         fi
+
+        cmp "$INSTALL_DIR/$relative" "$SROVA_INSTALL_DIR/$relative" || return 1
+        sha256sum "$SROVA_INSTALL_DIR/$relative" || return 1
     done
-    fi
-
-    if [ -z "$rust_audio_so" ]; then
-        echo "ERROR: librust_audio_core.so not found for SROVA headless package"
-        return 1
-    fi
-
-    dest_dir="$SROVA_INSTALL_DIR/src_rust/rust_audio_core/target/release"
-    mkdir -p "$dest_dir"
-    cp -a "$rust_audio_so" "$dest_dir/librust_audio_core.so"
-    chmod 0755 "$dest_dir/librust_audio_core.so"
-
-    echo "✅ SROVA headless Rust audio core: $dest_dir/librust_audio_core.so"
-    sha256sum "$dest_dir/librust_audio_core.so" || true
+    echo "Debian native runtime staging verified."
 }
 
 SYSTEMD_SYSTEM_DIR="$BUILD_ROOT/lib/systemd/system"
@@ -312,7 +230,11 @@ echo "📂 Copying source files..."
 # Copy main.py and new directory structure (src/)
 cp -r src/* "$INSTALL_DIR/"
 # Note: Rust .so files are copied separately below (see sections 2.1 and 2.2)
-if [ -f "version.txt" ]; then cp version.txt "$INSTALL_DIR/"; fi
+if [[ "$TYPE" == "deb" || "$TYPE" == "all" ]]; then
+    printf '%s\n' "$VERSION" > "$INSTALL_DIR/version.txt"
+elif [ -f "version.txt" ]; then
+    cp version.txt "$INSTALL_DIR/"
+fi
 
 # W24_ABOUT_GENERATE_BEGIN
 # Generate only inside package staging. Never rewrite tracked UI assets.
@@ -350,34 +272,25 @@ if [ "$USE_PY_BINARY" == "1" ]; then
     echo "✅ Bundled Python binary: $INSTALL_DIR/hiresti_app/hiresti_app"
 fi
 
-build_srova_native_release() {
-    local manifest="$1"
-
-    if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
-        cargo build --locked --manifest-path "$manifest" --release
-    else
-        cargo build --manifest-path "$manifest" --release
-    fi
-}
+# Debian release builds use the controlled native builder.
+if [[ "$TYPE" == "deb" || "$TYPE" == "all" ]]; then
+    python3 tools/deb_native_build.py \
+        --architecture "$DEB_ARCH" \
+        --source "$PWD" \
+        --build-root "$BUILD_ROOT" \
+        --destination "$INSTALL_DIR"
+else
 
 # 2.1 Build and bundle Rust visualizer core shared library (libviz_core.so)
 if [ -f "src_rust/rust_viz_core/Cargo.toml" ]; then
     if command -v cargo &> /dev/null; then
         echo "🦀 Building Rust visualizer core..."
-        build_srova_native_release src_rust/rust_viz_core/Cargo.toml
+        cargo build --manifest-path src_rust/rust_viz_core/Cargo.toml --release
         RUST_SO="src_rust/rust_viz_core/target/release/libviz_core.so"
         if [ ! -f "$RUST_SO" ]; then
             echo "Error: Rust build finished but $RUST_SO not found."
             exit 1
         fi
-        if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
-            if ! readelf -h "$RUST_SO" |
-                grep -Eq 'Machine:[[:space:]]*AArch64'; then
-                echo "ERROR: visualizer Rust core is not ARM64"
-                exit 1
-            fi
-        fi
-
         mkdir -p "$INSTALL_DIR/src_rust/rust_viz_core/target/release"
         cp "$RUST_SO" "$INSTALL_DIR/src_rust/rust_viz_core/target/release/"
         echo "✅ Bundled Rust core: $RUST_SO"
@@ -390,26 +303,19 @@ fi
 if [ -f "src_rust/rust_audio_core/Cargo.toml" ]; then
     if command -v cargo &> /dev/null; then
         echo "🦀 Building Rust audio core..."
-        build_srova_native_release src_rust/rust_audio_core/Cargo.toml
+        cargo build --manifest-path src_rust/rust_audio_core/Cargo.toml --release
         RUST_AUDIO_SO="src_rust/rust_audio_core/target/release/librust_audio_core.so"
         if [ ! -f "$RUST_AUDIO_SO" ]; then
             echo "Error: Rust audio build finished but $RUST_AUDIO_SO not found."
             exit 1
         fi
-        if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
-            if ! readelf -h "$RUST_AUDIO_SO" |
-                grep -Eq 'Machine:[[:space:]]*AArch64'; then
-                echo "ERROR: audio Rust core is not ARM64"
-                exit 1
-            fi
-        fi
-
         mkdir -p "$INSTALL_DIR/src_rust/rust_audio_core/target/release"
         cp "$RUST_AUDIO_SO" "$INSTALL_DIR/src_rust/rust_audio_core/target/release/"
         echo "✅ Bundled Rust audio core: $RUST_AUDIO_SO"
     else
         echo "⚠️ 'cargo' not found. Rust audio core will not be bundled."
     fi
+fi
 fi
 
 # 2.3 Install SROVA launcher helper
@@ -574,15 +480,8 @@ fi
 echo "📦 Bundling Python dependencies..."
 mkdir -p "$INSTALL_DIR/libs"
 
-# Debian release packages must use the committed dependency lock.
-# A locally installed Python package is not a release-build fallback.
-if [[ "$TYPE" == "deb" || "$TYPE" == "all" ]]; then
-    PYTHON_BUNDLE_LOCK="packaging/python-bundle-requirements.lock"
-    STRICT_PYTHON_BUNDLE=1
-else
-    PYTHON_BUNDLE_LOCK="${SROVA_PYTHON_BUNDLE_LOCK:-packaging/python-bundle-requirements.lock}"
-    STRICT_PYTHON_BUNDLE="${SROVA_STRICT_PYTHON_BUNDLE:-0}"
-fi
+PYTHON_BUNDLE_LOCK="${SROVA_PYTHON_BUNDLE_LOCK:-packaging/python-bundle-requirements.lock}"
+STRICT_PYTHON_BUNDLE="${SROVA_STRICT_PYTHON_BUNDLE:-0}"
 
 if [ ! -s "$PYTHON_BUNDLE_LOCK" ]; then
     echo "ERROR: Python bundle lock missing or empty: $PYTHON_BUNDLE_LOCK"
@@ -600,7 +499,7 @@ if ! pip3 install \
     --disable-pip-version-check \
     --no-input
 then
-    if [ "$STRICT_PYTHON_BUNDLE" = "1" ]; then
+    if [[ "$STRICT_PYTHON_BUNDLE" == "1" || "$TYPE" == "deb" || "$TYPE" == "all" ]]; then
         echo "ERROR: Strict Python bundle installation failed; local fallback is disabled."
         exit 1
     fi
@@ -659,25 +558,6 @@ for mod in modules:
 
 print("Copied local modules:", ", ".join(copied) if copied else "(none)")
 PY
-fi
-
-# AMD64 Debian portable-Python policy, retained from final V2.0.
-# Install all committed pins first; exclude only manifest-owned packages
-# explicitly supplied by Debian. Other architectures and formats retain
-# their existing dependency-bundling behavior.
-if [[ "$DEB_ARCH" == "amd64" &&       ( "$TYPE" == "deb" || "$TYPE" == "all" ) ]]; then
-    echo "Pruning Debian-supplied Python packages from AMD64 bundle..."
-    python3 packaging/amd64/prune_system_python_bundle.py \
-        "$INSTALL_DIR/libs" "$PYTHON_BUNDLE_LOCK"
-fi
-
-# ARM64 Debian uses the same accepted manifest-driven portability policy.
-# Debian provides Pillow and charset-normalizer; all other locked
-# portable distributions remain bundled. Do not affect AMD64 or RPM.
-if [[ "$DEB_ARCH" == "arm64" && "$TYPE" == "deb" ]]; then
-    echo "Pruning Debian-supplied Python packages from ARM64 bundle..."
-    python3 packaging/amd64/prune_system_python_bundle.py \
-        "$INSTALL_DIR/libs" "$PYTHON_BUNDLE_LOCK"
 fi
 
 # Keep RPM shebang checks happy: avoid /usr/bin/env python triggering brp-mangle-shebangs errors
@@ -833,7 +713,12 @@ EOF
 # 5.1 Install AppStream metadata for software centers
 METAINFO_SRC="flatpak/${APP_ID}.metainfo.xml"
 METAINFO_DIR="$BUILD_ROOT/usr/share/metainfo"
-if [ -f "$METAINFO_SRC" ]; then
+if [[ "$TYPE" == "deb" || "$TYPE" == "all" ]]; then
+    mkdir -p "$METAINFO_DIR"
+    python3 tools/deb_release_metadata.py appstream \
+        "$VERSION" CHANGELOG.md "$METAINFO_SRC" \
+        "$METAINFO_DIR/${APP_ID}.metainfo.xml"
+elif [ -f "$METAINFO_SRC" ]; then
     mkdir -p "$METAINFO_DIR"
     cp "$METAINFO_SRC" "$METAINFO_DIR/${APP_ID}.metainfo.xml"
     echo "✅ Installed AppStream metadata: /usr/share/metainfo/${APP_ID}.metainfo.xml"
@@ -1061,13 +946,281 @@ if id "$SERVICE_USER" >/dev/null 2>&1; then
     chown "$SERVICE_USER:$service_group" "$STATE_DIR/.config" "$STATE_DIR/.local" "$STATE_DIR/.local/share" "$STATE_DIR/.cache"
 fi
 
-if [ ! -e "$ENV_FILE" ] && [ -f "$LEGACY_ENV_FILE" ]; then
-    cp -p "$LEGACY_ENV_FILE" "$ENV_FILE"
-    chmod 0640 "$ENV_FILE" || true
-fi
+# Preserve existing configuration precedence.
+# The legacy migration input is not the stock service EnvironmentFile.
+# Keep the original file, but do not introduce K3 through migration.
+if [ ! -e "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ] && \
+   { [ -e "$LEGACY_ENV_FILE" ] || [ -L "$LEGACY_ENV_FILE" ]; }; then
+    if ! /usr/bin/python3 - "$LEGACY_ENV_FILE" "$ENV_FILE" \
+        "$SERVICE_USER" "$service_group" <<'PY_K3_MIGRATION'
+import grp
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import sys
+import tempfile
 
-if id "$SERVICE_USER" >/dev/null 2>&1; then
-    chown "$SERVICE_USER:$service_group" "$ENV_FILE" 2>/dev/null || true
+
+K3 = "SROVA_REM2N10_STARTUP_SILENCE_MS"
+
+
+class MigrationBlocked(ValueError):
+    pass
+
+
+# Recognize a conservative subset of systemd EnvironmentFile records.
+# Values are never decoded, merged, normalized, or executed.
+NEWLINE = r"(?:\r?\n|\Z)"
+ESCAPE = r"\\(?:[^\r\n]|\n)"
+SINGLE = r"'[^']*'"
+DOUBLE = r'"(?:[^"\\]|' + ESCAPE + r')*"'
+
+PLAIN_FIRST = (
+    r"""(?:[^ \t\r\n'"\\]|""" + ESCAPE + r")"
+)
+
+PLAIN_REST = (
+    r"(?:[^\\\r\n]|" + ESCAPE + r")*"
+)
+
+VALUE = (
+    r"(?:"
+    + SINGLE
+    + r"|"
+    + DOUBLE
+    + r"|"
+    + PLAIN_FIRST
+    + PLAIN_REST
+    + r")?"
+)
+
+ASSIGNMENT = re.compile(
+    r"[ \t]*(?P<key>[A-Za-z_][A-Za-z0-9_]*)"
+    r"[ \t]*=[ \t]*"
+    + VALUE
+    + r"[ \t]*"
+    + NEWLINE
+)
+
+COMMENT_OR_BLANK = re.compile(
+    r"[ \t]*(?:[#;][^\r\n]*)?"
+    + NEWLINE
+)
+
+
+def migration_bytes(original):
+    try:
+        text = original.decode("utf-8")
+    except UnicodeError:
+        raise MigrationBlocked("unsupported encoding") from None
+
+    if (
+        "\ufeff" in text
+        or any(
+            ord(char) < 32 and char not in "\t\r\n"
+            for char in text
+        )
+        or re.search(r"\r(?!\n)", text)
+        or "\\\r\n" in text
+        or text.endswith("\\\n")
+    ):
+        raise MigrationBlocked("unsupported record syntax")
+
+    retained = []
+    pos = 0
+
+    while pos < len(text):
+        comment = COMMENT_OR_BLANK.match(text, pos)
+
+        if comment and comment.end() > pos:
+            record = comment.group()
+
+            if record.rstrip("\r\n").endswith("\\"):
+                raise MigrationBlocked(
+                    "ambiguous comment continuation"
+                )
+
+            retained.append(record)
+            pos = comment.end()
+            continue
+
+        match = ASSIGNMENT.match(text, pos)
+
+        if match is None or match.end() <= pos:
+            raise MigrationBlocked(
+                "ambiguous environment record"
+            )
+
+        if match.group("key") != K3:
+            retained.append(match.group())
+
+        pos = match.end()
+
+    return "".join(retained).encode("utf-8")
+
+
+def migrate(legacy, destination, uid, gid):
+    legacy = Path(legacy)
+    destination = Path(destination)
+
+    # Any existing destination, including an unusual object,
+    # blocks migration. Never replace or chown it.
+    if os.path.lexists(destination):
+        return "PERSISTENT_UNCHANGED"
+
+    try:
+        fd = os.open(
+            legacy,
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | os.O_NONBLOCK,
+        )
+    except FileNotFoundError:
+        return "NO_LEGACY_INPUT"
+
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+
+        if not stat.S_ISREG(before.st_mode):
+            raise MigrationBlocked(
+                "unsupported legacy file type"
+            )
+
+        # Bound resource consumption by a maintainer script.
+        limit = 1024 * 1024
+        original = stream.read(limit + 1)
+
+        if len(original) > limit:
+            raise MigrationBlocked(
+                "legacy file exceeds migration limit"
+            )
+
+        after = os.fstat(stream.fileno())
+
+        if (
+            before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+            or len(original) != after.st_size
+        ):
+            raise MigrationBlocked(
+                "legacy input changed during migration"
+            )
+
+    migrated = migration_bytes(original)
+
+    # Keep staging inaccessible to the service account until
+    # publication. Create-only hard linking prevents overwrite.
+    parent = destination.parent
+
+    directory_fd = os.open(
+        parent,
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW,
+    )
+
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix=".srova-env-migration.",
+            dir=parent,
+        ) as directory:
+
+            staging = Path(directory)
+
+            staging_fd = os.open(
+                staging,
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | os.O_NOFOLLOW,
+            )
+
+            try:
+                info = os.fstat(staging_fd)
+
+                if (
+                    info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700
+                ):
+                    raise MigrationBlocked(
+                        "unsafe migration staging directory"
+                    )
+
+                staged_fd = os.open(
+                    "environment",
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=staging_fd,
+                )
+
+                with os.fdopen(staged_fd, "wb") as stream:
+                    stream.write(migrated)
+                    stream.flush()
+
+                    os.fchown(
+                        stream.fileno(),
+                        uid,
+                        gid,
+                    )
+
+                    os.fchmod(
+                        stream.fileno(),
+                        0o640,
+                    )
+
+                    os.fsync(stream.fileno())
+
+                try:
+                    os.link(
+                        "environment",
+                        destination.name,
+                        src_dir_fd=staging_fd,
+                        dst_dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                except FileExistsError:
+                    return "PERSISTENT_UNCHANGED"
+
+            finally:
+                os.close(staging_fd)
+
+    finally:
+        os.close(directory_fd)
+
+    return "LEGACY_MIGRATED_WITHOUT_K3"
+
+
+if __name__ == "__main__":
+    try:
+        uid = pwd.getpwnam(sys.argv[3]).pw_uid
+        gid = grp.getgrnam(sys.argv[4]).gr_gid
+
+        result = migrate(
+            sys.argv[1],
+            sys.argv[2],
+            uid,
+            gid,
+        )
+
+        print("SROVA_ENV_MIGRATION=" + result)
+
+    except (MigrationBlocked, OSError, KeyError):
+        # Never print configuration contents or exception details.
+        # Leave the source intact and retain existing install policy.
+        print(
+            "SROVA_ENV_MIGRATION=BLOCKED_OR_UNSUPPORTED",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+PY_K3_MIGRATION
+    then
+        echo "WARNING: SROVA legacy environment migration requires manual review; original retained." >&2
+    fi
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
@@ -1259,15 +1412,21 @@ Description: $DESCRIPTION
  $DISPLAY_NAME is a headless audiophile player for Local Music, TIDAL, Qobuz, and Internet Radio.
 EOF
     install_srova_headless_files
-    install_srova_headless_rust_audio_core
+    verify_srova_headless_native_cores
     install_deb_maintainer_scripts
     finalize_deb_headless_payload
     mkdir -p dist
     clean_package_payload
+    python3 tools/deb_python_payload.py normalize "$SROVA_INSTALL_DIR/libs"
+    python3 tools/deb_release_metadata.py prepare \
+        "$BUILD_ROOT" "$VERSION" "$DEB_ARCH" CHANGELOG.md
     normalize_deb_payload_permissions
     validate_deb_network_payload
     dpkg-deb --root-owner-group --build "$BUILD_ROOT" "dist/${APP_NAME}_${VERSION}_${DEB_ARCH}.deb"
     validate_deb_network_archive "dist/${APP_NAME}_${VERSION}_${DEB_ARCH}.deb"
+    python3 tools/deb_python_payload.py verify-archive "dist/${APP_NAME}_${VERSION}_${DEB_ARCH}.deb" --stage "$SROVA_INSTALL_DIR/libs"
+    python3 tools/deb_release_metadata.py verify-archive \
+        "$BUILD_ROOT" "dist/${APP_NAME}_${VERSION}_${DEB_ARCH}.deb"
     echo "✅ DEB created."
 
 elif [ "$TYPE" == "rpm" ]; then
@@ -1302,15 +1461,21 @@ Description: $DESCRIPTION
  $DISPLAY_NAME is a headless audiophile player for Local Music, TIDAL, Qobuz, and Internet Radio.
 EOF
     install_srova_headless_files
-    install_srova_headless_rust_audio_core
+    verify_srova_headless_native_cores
     install_deb_maintainer_scripts
     finalize_deb_headless_payload
     mkdir -p dist
     clean_package_payload
+    python3 tools/deb_python_payload.py normalize "$SROVA_INSTALL_DIR/libs"
+    python3 tools/deb_release_metadata.py prepare \
+        "$BUILD_ROOT" "$VERSION" "$DEB_ARCH" CHANGELOG.md
     normalize_deb_payload_permissions
     validate_deb_network_payload
     dpkg-deb --root-owner-group --build "$BUILD_ROOT" "dist/${APP_NAME}_${VERSION}_${DEB_ARCH}.deb"
     validate_deb_network_archive "dist/${APP_NAME}_${VERSION}_${DEB_ARCH}.deb"
+    python3 tools/deb_python_payload.py verify-archive "dist/${APP_NAME}_${VERSION}_${DEB_ARCH}.deb" --stage "$SROVA_INSTALL_DIR/libs"
+    python3 tools/deb_release_metadata.py verify-archive \
+        "$BUILD_ROOT" "dist/${APP_NAME}_${VERSION}_${DEB_ARCH}.deb"
     echo "✅ DEB created."
 
     # Remove DEBIAN metadata before RPM build to avoid unpackaged-file errors.

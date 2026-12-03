@@ -121,8 +121,22 @@ test("accepted INT-6 TIDAL and context-menu regions remain byte-identical", () =
   ];
 
   for (const region of protectedRegions) {
+    let sourceRegion = section(region.begin, region.end);
+    if (region.name === "TIDAL track menu") {
+      // Remove *only* the authorized V2.2 single-track TLR addition.
+      // The INT-6 original remains subject to the historical exact SHA lock.
+      const addition = [
+        '    addMenuButton("bookmark_add", "Add to The Listening Room", function() {',
+        '        tlrAddTrack(payload[0]);',
+        '    });',
+        ''
+      ].join("\n");
+      assert.equal(sourceRegion.split(addition).length, 2,
+        "TLR TIDAL addition must occur exactly once");
+      sourceRegion = sourceRegion.replace(addition, "");
+    }
     const actual = crypto.createHash("sha256")
-      .update(section(region.begin, region.end), "utf8")
+      .update(sourceRegion, "utf8")
       .digest("hex");
 
     assert.equal(
@@ -164,6 +178,7 @@ function realTidalMenuFixture(tracks) {
       calls.playlist.push(ids),
     startTidalRadioFromSeed: (...args) =>
       calls.radio.push(args),
+    tlrAddTrack: track => {calls.tlr = track;},
     positionQueuePopover: (...args) =>
       calls.positions.push(args)
   };
@@ -201,7 +216,7 @@ test("real TIDAL My Songs menu exposes radio using shared positioning", () => {
   const menu = openRealTidalMenu(f, 0);
   const expected = [
     "Play Now", "Play Next", "Add to Queue",
-    "Add to Playlist", "Start Radio"
+    "Add to The Listening Room", "Add to Playlist", "Start Radio"
   ];
   assert.equal(menu.popover.children.length, expected.length);
   expected.forEach((label, i) => {
@@ -283,7 +298,10 @@ test("real TIDAL helper without opt-in omits Start Radio", () => {
   );
   assert.equal(f.calls.positions.length, 1);
   const menu = f.calls.positions[0][1];
-  assert.equal(menu.children.length, 4);
+  assert.equal(menu.children.length, 5);
+  assert.ok(menu.children.some(btn =>
+    btn.innerHTML.includes("Add to The Listening Room")
+  ));
   assert.ok(!menu.children.some(
     btn => btn.innerHTML.includes("Start Radio")
   ));

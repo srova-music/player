@@ -415,40 +415,27 @@ def test_set_limiter_ratio_forwards_to_rust():
 
 
 def test_not_negotiated_with_limiter_schedules_retry_without_limiter(monkeypatch):
-    scheduled = []
-    monkeypatch.setattr(rust_audio.GLib, "idle_add", lambda fn, *args: scheduled.append((fn, args)) or 1)
+    from test_fd02_deferred_recovery import make_adapter, execute
 
-    calls = []
-    adapter = object.__new__(rust_audio.RustAudioPlayerAdapter)
-    adapter.limiter_enabled = True
-    adapter._limiter_negotiation_retry_pending = False
-    adapter._last_loaded_uri = "file:///tmp/test.flac"
-    adapter.output_state = "idle"
-    adapter.output_error = None
-    adapter._rust_last_play_ts = time.monotonic()
-    adapter.set_limiter_enabled = lambda enabled: calls.append(("limiter", enabled)) or True
-    adapter.set_uri = lambda uri: calls.append(("uri", uri))
-    adapter.play = lambda: calls.append(("play",))
+    adapter, calls, scheduled, _ = make_adapter(monkeypatch)
 
-    rust_audio.RustAudioPlayerAdapter._apply_rust_error_policy(
-        adapter,
+    adapter._apply_rust_error_policy(
         "codec",
         "streaming stopped, reason not-negotiated (-4)",
     )
 
     assert adapter.output_state == "fallback"
-    assert adapter.output_error == "Limiter disabled: incompatible with current stream; retrying"
+    assert adapter.output_error == (
+        "Limiter disabled: incompatible with current stream; retrying"
+    )
+
     assert len(scheduled) == 1
+    assert execute(scheduled[0]) is False
 
-    fn, args = scheduled[0]
-    fn(*args)
-
-    assert calls == [
-        ("limiter", False),
-        ("uri", "file:///tmp/test.flac"),
-        ("play",),
-    ]
+    assert calls == ["limiter", "uri", "play"]
+    assert adapter.limiter_enabled is False
     assert adapter._limiter_negotiation_retry_pending is False
+
 
 
 def test_set_tube_enabled_forwards_to_rust():

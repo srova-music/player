@@ -552,3 +552,197 @@ test("About Suite terminology and refreshed cache key", () => {
         /w24_about_changelog_js1_r7_heading_suite_js1/
     );
 });
+
+
+const approvedV22 = [
+    "Introducing TLR — The Listening Room: An intelligent, evolving collection of recently played music from TIDAL, Qobuz and My Music, with Keep, Remove, Auto-Play and selectable collection sizes of 20, 50 or 100 recordings.",
+    "Golden Glow: Distinctive visual identification of TLR playback across the SROVA interface.",
+    "Smarter Infinite Play: Automatically follows the last successfully played streaming service, eliminating the need for manual switching between TIDAL and Qobuz when available.",
+    "Improved Audio Engine: Substantial improvements to playback stability, reliability and audio continuity across all music sources.",
+    "Opening-Audio Protection: Improved DAC initialization to protect against clipping at the beginning of recordings.",
+    "Improved Bit-Perfect Playback: Strengthened audio integrity and exclusive DAC handling.",
+    "Improved CUE Support: Integration of CUE recordings with The Listening Room.",
+    "Improved Queue Management: Refinements to Play Queue and cross-source playback transitions.",
+    "User Interface Refinements: Improved navigation, responsive layouts, drag-and-drop feedback and visual consistency.",
+    "General Stability Improvements and Bug Fixes."
+];
+
+
+function v22ReleasePayload(highlights = approvedV22) {
+    return {
+        schema: 1,
+        package_version: "2.2-1",
+        display_version: "2.2",
+        release_date: null,
+        highlights
+    };
+}
+
+test("V2.2 renders all ten approved highlights without a release date", async () => {
+    const f = fixture({
+        version: "2.2",
+        packageVersion: "2.2-1",
+        releasePayload: v22ReleasePayload()
+    });
+
+    await settle();
+
+    const release = byClass(
+        f.surface, "settingsAboutRelease"
+    );
+    const list = byClass(
+        release, "settingsAboutHighlights"
+    );
+
+    assert.ok(list);
+    assert.equal(list.children.length, 10);
+    assert.deepEqual(
+        list.children.map(item => item.textContent),
+        approvedV22
+    );
+
+    assert.equal(
+        byClass(release, "settingsAboutReleaseVersion")
+            .textContent,
+        "Version 2.2 — Selected highlights"
+    );
+
+    assert.equal(
+        byClass(f.surface, "settingsAboutVersion").textContent,
+        "Ver 2.2"
+    );
+
+    assert.equal(
+        byClass(f.surface, "settingsSectionText").textContent,
+        "About SROVA 2.2"
+    );
+
+    assert.equal(
+        byClass(release, "settingsAboutReleaseUnavailable"),
+        undefined
+    );
+
+    const text = collect(release, () => true)
+        .map(node => node.textContent)
+        .join("\n");
+
+    assert.doesNotMatch(text, /\d{4}-\d{2}-\d{2}/);
+    assert.doesNotMatch(text, /\bnull\b/);
+    assert.match(changelog, /^## 2\.2 \(`2\.2-1`\)$/m);
+});
+
+test("V2.2 accepts 10 highlights and a 220-character item", async () => {
+    const values = ["x".repeat(220)];
+
+    for (let n = 2; n <= 10; n++) {
+        values.push("Highlight " + n);
+    }
+
+    const f = fixture({
+        version: "2.2",
+        packageVersion: "2.2-1",
+        releasePayload: v22ReleasePayload(values)
+    });
+
+    await settle();
+
+    const list = byClass(
+        f.surface, "settingsAboutHighlights"
+    );
+
+    assert.ok(list);
+    assert.deepEqual(
+        list.children.map(item => item.textContent),
+        values
+    );
+});
+
+test("V2.2 rejects an eleventh highlight", async () => {
+    const f = fixture({
+        version: "2.2",
+        packageVersion: "2.2-1",
+        releasePayload: v22ReleasePayload([
+            ...approvedV22, "Eleventh highlight."
+        ])
+    });
+
+    await settle();
+
+    assert.equal(
+        byClass(f.surface, "settingsAboutHighlights"),
+        undefined
+    );
+
+    assert.ok(
+        byClass(f.surface, "settingsAboutReleaseUnavailable")
+    );
+});
+
+test("V2.2 rejects a 221-character highlight", async () => {
+    const f = fixture({
+        version: "2.2",
+        packageVersion: "2.2-1",
+        releasePayload: v22ReleasePayload(["x".repeat(221)])
+    });
+
+    await settle();
+
+    assert.equal(
+        byClass(f.surface, "settingsAboutHighlights"),
+        undefined
+    );
+
+    assert.ok(
+        byClass(f.surface, "settingsAboutReleaseUnavailable")
+    );
+});
+
+test("Historical package still requires dated metadata", async () => {
+    const f = fixture({
+        releasePayload: {
+            schema: 1,
+            package_version: "2.0-1",
+            display_version: "2.0",
+            release_date: null,
+            highlights: ["Historical improvement."]
+        }
+    });
+
+    await settle();
+
+    assert.equal(
+        byClass(f.surface, "settingsAboutHighlights"),
+        undefined
+    );
+
+    assert.ok(
+        byClass(f.surface, "settingsAboutReleaseUnavailable")
+    );
+});
+
+test("Undated V2.2 metadata requires exact installed identity", async () => {
+    const f = fixture({
+        version: "2.2",
+        packageVersion: "2.2-2",
+        releasePayload: v22ReleasePayload()
+    });
+
+    await settle();
+
+    assert.equal(
+        byClass(f.surface, "settingsAboutHighlights"),
+        undefined
+    );
+});
+
+test("V2.2 About cache key identifies the current renderer", () => {
+    const html = fs.readFileSync(
+        path.join(root, "src/ui_web/index.html"),
+        "utf8"
+    );
+
+    assert.match(
+        html,
+        /-ui-f5-20261203-ui-f3-20261203/
+    );
+});

@@ -16,6 +16,10 @@ from _rust import audio as rust_audio  # noqa: E402
 
 class FakeRust:
     def __init__(self, output_rc=0):
+        self._call_lock = threading.RLock()
+        self._closed = False
+        self._completion_cut = 0
+        self._last_eos_receipt = 0
         self.available = True
         self.output_rc = output_rc
         self.play_calls = 0
@@ -130,26 +134,21 @@ def test_play_guard_denial_or_exception_fails_closed(guard):
 
 
 def test_limiter_retry_cannot_replay_when_guard_denies(monkeypatch):
-    adapter = _make_adapter()
-    adapter.set_native_audio_guard(lambda *_args, **_kwargs: False)
-    adapter.limiter_enabled = True
-    adapter._limiter_negotiation_retry_pending = False
-    adapter._last_loaded_uri = "file:///music/test.flac"
-    adapter._live_radio_mode = False
-    adapter.set_limiter_enabled = lambda _enabled: True
-    adapter.set_uri = lambda _uri: None
-    callbacks = []
-    monkeypatch.setattr(
-        rust_audio.GLib,
-        "idle_add",
-        lambda callback, *_args: callbacks.append(callback) or 1,
-    )
+    from test_fd02_deferred_recovery import make_adapter, execute
+
+    adapter, calls, scheduled, _ = make_adapter(monkeypatch)
+
+    adapter._native_audio_guard = lambda *_args, **_kwargs: False
 
     adapter._apply_rust_error_policy("codec", "not-negotiated")
-    assert len(callbacks) == 1
-    assert callbacks[0]() is False
-    assert adapter._rust.play_calls == 0
-    assert adapter._cached_is_playing is False
+
+    assert len(scheduled) == 1
+    assert execute(scheduled[0]) is False
+
+    assert calls == ["limiter", "uri"]
+    assert not adapter._cached_is_playing
+    assert adapter._limiter_negotiation_retry_pending is False
+
 
 
 def test_persistent_spectrum_recovery_cannot_replay_when_guard_denies():

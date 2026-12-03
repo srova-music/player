@@ -1,0 +1,53 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="../../../src/ui_web/srova.css"><link rel="stylesheet" href="../../../src/ui_web/tlr.css">
+<style>body{background:#050505}#playerBar{position:fixed;bottom:0;height:48px;background:#181818;color:#eee;width:100%;z-index:1}#queueView{padding:20px;color:#ccc}@media(max-width:640px) and (orientation:portrait){header{min-height:91px !important;box-sizing:border-box}}</style>
+</head><body>
+<header><button id="queueBtn">QUEUE</button></header>
+<div id="homeView"></div><div id="queueView" style="display:none">Play Queue</div><div id="tlrView" style="display:none"></div>
+<div id="playerBar">SROVA ORIGINAL PLAYER BAR</div>
+<script>
+window.__commands=[]; window.__toasts=[];
+window.__collection={collection_revision:0,capacity:50,automatic_updates:true,entries:[],count:0,kept_count:0,unkept_count:0,keep_all_state:'none'};
+window.__transport={ok:true,playback_origin:'idle',tm_active:false,playback_generation:0,entry_id:null,committed:false,phase:'inactive'};
+window.__update=function(){ var c=window.__collection;c.count=c.entries.length;c.kept_count=c.entries.filter(e=>e.kept).length;c.unkept_count=c.count-c.kept_count;c.keep_all_state=c.count?(c.kept_count===c.count?'all':c.kept_count?'some':'none'):'none';};
+window.__addSeed=function(i,source){const id='tm:'+String(i).padStart(32,'0'); const recording=source==='qobuz'?'qobuz:'+i:source==='local'?'local:'+String(i).padStart(32,'a'):String(1000+i); __collection.entries.unshift({entry_id:id,recording_id:recording,source:source||'tidal',kept:false,metadata:{title:'Song '+i,artist:'Artist '+i,album:'Album '+Math.ceil(i/2),quality:'CD',duration:180,cover:''}});__collection.collection_revision++;__update();return id;};
+window.__addSeed(1,'tidal');window.__addSeed(2,'qobuz');window.__addSeed(3,'local');
+window.showQueueActionToast=function(s,err){__toasts.push([s,err]);};
+window.requireNativePlaybackAvailable=function(){return true;};
+window.formatTime=function(sec){return Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0')};
+window.localAlbumArtDataUri=function(){return '';};window.applyLocalArtworkFallback=function(){};
+window.showView=function(name){document.getElementById('queueView').style.display=name==='queue'?'block':'none';document.getElementById('homeView').style.display=name==='home'?'block':'none';};
+window.showQueue=function(){window.showView('queue');};window.goBackFromQueue=function(){window.showView('home');};window.loadQueue=function(){__commands.push('loadQueue');};
+window.nextTrack=function(){__commands.push('normalNext');};window.prevTrack=function(){__commands.push('normalPrev');};window.togglePlayPause=function(){__commands.push('normalPlayPause');};window.requestSeekTo=function(){__commands.push('normalSeek');};
+window.toggleRepeat=function(){__commands.push('normalRepeat');};window.toggleShuffle=function(){__commands.push('normalShuffle');};
+window.playing=true;window.pollStatus=function(){};
+window.fetch=async function(path, options){options=options||{};var data;
+if(path==='/api/time-machine/state')data={ok:true,collection:JSON.parse(JSON.stringify(__collection)),observed_playback_generation:__transport.playback_generation};
+else if(path==='/api/time-machine/transport' && (!options.method||options.method==='GET'))data=JSON.parse(JSON.stringify(__transport));
+else if(path==='/api/time-machine/transport'){
+var req=JSON.parse(options.body);__commands.push(req);if(req.expected_generation!==__transport.playback_generation)data={ok:true,outcome:'stale'};
+else {if(req.operation==='play'){__transport.playback_generation++;__transport.tm_active=true;__transport.playback_origin='time_machine';__transport.entry_id=req.entry_id;__transport.phase='playing';__transport.committed=true;}
+if(req.operation==='stop'){__transport.tm_active=false;__transport.playback_origin='idle';__transport.entry_id=null;}
+data={ok:true,outcome:'scheduled'};}}
+else if(path==='/api/time-machine/action'){
+const req=JSON.parse(options.body);__commands.push(req);let c=__collection;
+if(req.expected_revision!==c.collection_revision||req.expected_generation!==__transport.playback_generation)data={ok:true,outcome:'stale'};
+else{let outcome='applied',entry=c.entries.find(e=>e.entry_id===req.entry_id);
+if(req.operation==='keep'){entry.kept=req.kept;}
+if(req.operation==='keep_all'){const v=!c.entries.every(e=>e.kept);c.entries.forEach(e=>e.kept=v);}
+if(req.operation==='delete'){c.entries=c.entries.filter(e=>e.entry_id!==req.entry_id);}
+if(req.operation==='clear'){c.entries=c.entries.filter(e=>e.kept);}
+if(req.operation==='clear_all'&&req.confirmed){c.entries=[];}
+if(req.operation==='reorder'){const at=c.entries.findIndex(e=>e.entry_id===req.entry_id);const e=c.entries.splice(at,1)[0];c.entries.splice(req.index,0,e);}
+if(req.operation==='capacity'){c.capacity=req.capacity;c.entries=c.entries.slice(0,req.capacity);}
+if(req.operation==='automatic_updates'){c.automatic_updates=req.enabled;}
+if(req.operation==='add'){if(c.count===c.capacity&&c.entries.every(e=>e.kept)&&!req.decision){outcome='decision_required';}else{const e={entry_id:'tm:'+String(Math.random()).slice(2).padStart(32,'0').slice(0,32),recording_id:req.track_id,source:req.track_id.startsWith('qobuz:')?'qobuz':req.track_id.startsWith('local:')?'local':'tidal',kept:false,metadata:req.metadata};c.entries.unshift(e);}}
+if(outcome==='applied'){c.collection_revision++;__update();}else if(outcome==='decision_required'){}else{c.collection_revision++;__update();}
+data={ok:true,outcome:outcome};}}
+else if(path==='/tidal/queue')data={tracks:[],queue_index:0};
+else data={result:'ok'};
+return {ok:true,json:async()=>data};
+};
+</script>
+<script src="../../../src/ui_web/tlr.js"></script>
+</body></html>

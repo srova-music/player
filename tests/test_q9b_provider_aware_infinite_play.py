@@ -115,114 +115,130 @@ def test_q9b_effective_provider_rules_preserve_saved_preference(
         SimpleNamespace(qobuz_backend=qobuz),
     )
 
-    original_settings = backend._APP_SETTINGS
-    try:
-        backend._APP_SETTINGS = dict(original_settings)
-        backend._APP_SETTINGS["infinite_play_provider"] = "qobuz"
+    monkeypatch.setattr(
+        backend,
+        "_APP_SETTINGS",
+        dict(backend._APP_SETTINGS),
+    )
 
-        monkeypatch.setattr(
-            backend,
-            "_tidal_login_snapshot",
-            lambda: True,
-        )
+    monkeypatch.setattr(
+        backend,
+        "_tidal_login_snapshot",
+        lambda: True,
+    )
 
-        assert (
-            backend._effective_infinite_play_provider()
-            == "qobuz"
-        )
+    settings = backend._APP_SETTINGS
 
-        qobuz.usable = False
+    # The former manual preference is not playback history.
+    settings["infinite_play_provider"] = "qobuz"
+    settings["infinite_play_last_streaming_provider"] = None
 
-        assert (
-            backend._effective_infinite_play_provider()
-            == "tidal"
-        )
-        assert (
-            backend._infinite_play_saved_provider()
-            == "qobuz"
-        )
+    assert backend._infinite_play_saved_provider() is None
+    assert backend._effective_infinite_play_provider() is None
 
-        monkeypatch.setattr(
-            backend,
-            "_tidal_login_snapshot",
-            lambda: False,
-        )
+    # A verified Qobuz start becomes authoritative.
+    settings["infinite_play_last_streaming_provider"] = "qobuz"
 
-        assert (
-            backend._effective_infinite_play_provider()
-            is None
-        )
+    assert backend._infinite_play_saved_provider() == "qobuz"
+    assert backend._effective_infinite_play_provider() == "qobuz"
 
-        qobuz.usable = True
+    # Losing Qobuz authentication must not silently switch
+    # Infinite Play to the available TIDAL account.
+    qobuz.usable = False
 
-        assert (
-            backend._effective_infinite_play_provider()
-            == "qobuz"
-        )
-        assert (
-            backend._infinite_play_saved_provider()
-            == "qobuz"
-        )
-    finally:
-        backend._APP_SETTINGS = original_settings
+    assert backend._effective_infinite_play_provider() is None
+    assert backend._infinite_play_saved_provider() == "qobuz"
+
+    qobuz.usable = True
+
+    assert backend._effective_infinite_play_provider() == "qobuz"
+
+    # A later verified TIDAL start changes the provider.
+    settings["infinite_play_last_streaming_provider"] = "tidal"
+
+    assert backend._infinite_play_saved_provider() == "tidal"
+    assert backend._effective_infinite_play_provider() == "tidal"
+
+    monkeypatch.setattr(
+        backend,
+        "_tidal_login_snapshot",
+        lambda: False,
+    )
+
+    assert backend._effective_infinite_play_provider() is None
+    assert backend._infinite_play_saved_provider() == "tidal"
 
 
 def test_q9b_provider_setting_is_independent_and_persisted(
     monkeypatch,
 ):
     qobuz = FakeQobuz(True)
+    saved = []
 
     monkeypatch.setattr(
         backend,
         "APP_INSTANCE",
         SimpleNamespace(qobuz_backend=qobuz),
     )
+
+    monkeypatch.setattr(
+        backend,
+        "_APP_SETTINGS",
+        dict(backend._APP_SETTINGS),
+    )
+
     monkeypatch.setattr(
         backend,
         "_tidal_login_snapshot",
         lambda: True,
     )
+
     monkeypatch.setattr(
         backend,
         "_save_app_settings",
-        lambda: None,
+        lambda: saved.append(dict(backend._APP_SETTINGS)) or True,
     )
 
-    original_settings = backend._APP_SETTINGS
+    backend._APP_SETTINGS[
+        "infinite_play_last_streaming_provider"
+    ] = "qobuz"
 
-    try:
-        backend._APP_SETTINGS = dict(original_settings)
+    state = backend._set_tidal_infinite_play_settings(
+        enabled=True,
+        mode="surprise_me",
+    )
 
-        state = backend._set_tidal_infinite_play_settings(
-            enabled=True,
-            mode="surprise_me",
-            provider="qobuz",
+    assert state["enabled"] is True
+    assert state["mode"] == "surprise_me"
+    assert state["provider"] == "qobuz"
+    assert state["effective_provider"] == "qobuz"
+
+    assert len(saved) == 1
+    assert saved[0]["tidal_infinite_play"] is True
+    assert saved[0]["tidal_infinite_play_mode"] == "surprise_me"
+
+    # The settings endpoint must not change provider memory.
+    before = dict(backend._APP_SETTINGS)
+
+    with pytest.raises(ValueError, match="automatically"):
+        backend._set_tidal_infinite_play_settings(
+            enabled=False,
+            provider="tidal",
         )
 
-        assert state["enabled"] is True
-        assert state["mode"] == "surprise_me"
-        assert state["provider"] == "qobuz"
-        assert state["effective_provider"] == "qobuz"
+    assert backend._APP_SETTINGS == before
+    assert len(saved) == 1
 
-        # Temporarily losing Qobuz falls back to TIDAL without
-        # overwriting the saved Qobuz preference.
-        qobuz.usable = False
+    state = backend._set_tidal_infinite_play_settings(
+        enabled=False,
+    )
 
-        assert (
-            backend._effective_infinite_play_provider()
-            == "tidal"
-        )
-        assert (
-            backend._infinite_play_saved_provider()
-            == "qobuz"
-        )
+    assert state["enabled"] is False
+    assert state["mode"] == "surprise_me"
+    assert state["provider"] == "qobuz"
 
-        with pytest.raises(ValueError):
-            backend._set_tidal_infinite_play_settings(
-                provider="spotify"
-            )
-    finally:
-        backend._APP_SETTINGS = original_settings
+    assert len(saved) == 2
+    assert backend._infinite_play_saved_provider() == "qobuz"
 
 
 @pytest.mark.parametrize(
@@ -715,7 +731,17 @@ def test_q9b_qobuz_tail_eos_enters_existing_serialized_autofill(
         FakeThread,
     )
 
-    backend.play_next_track()
+    coordinator = type(backend._TM_COORDINATOR)()
+
+    monkeypatch.setattr(
+        backend,
+        "_TM_COORDINATOR",
+        coordinator,
+    )
+
+    ticket = coordinator.begin_normal("qobuz:900")
+
+    backend.play_next_track(_tm_ticket=ticket)
 
     assert len(started) == 1
     assert started[0][0] is backend._autofill_queue
@@ -785,23 +811,42 @@ def test_q9b_settings_and_status_publish_provider_state():
     ).read_text(encoding="utf-8")
 
     assert (
-        '"infinite_play_provider": "tidal"'
+        '"infinite_play_last_streaming_provider": None'
         in source
     )
+
+    assert (
+        'data.pop("infinite_play_provider", None)'
+        in source
+    )
+
+    assert (
+        '"infinite_play_provider": "tidal"'
+        not in source
+    )
+
     assert (
         '"infinite_play_provider": '
         "_infinite_play_saved_provider()"
         in source
     )
+
     assert (
         '"infinite_play_effective_provider": '
         "_effective_infinite_play_provider()"
         in source
     )
+
     assert (
         '"/api/settings/infinite-play"'
         in source
     )
+
+    assert (
+        '"/api/settings/tidal-infinite-play"'
+        in source
+    )
+
     assert (
         '"/api/infinite-play/refill"'
         in source

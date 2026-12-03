@@ -757,28 +757,31 @@ def test_q4_qobuz_resolution_workers_are_statically_bounded():
 
 
 def test_qobuz_eos_hook_distinguishes_direct_proof_and_shared_queue():
-    """Direct Q4 proof stays isolated; queued Qobuz advances Q5 shared queue."""
-    from pathlib import Path
-    source = (
-        Path(__file__).resolve().parents[1] / "src" / "main_headless.py"
-    ).read_text(encoding="utf-8")
+    """Only authenticated EOS may advance the queue or retire direct proof."""
+    from test_qobuz_queue import _run_qobuz_eos
 
-    start = source.index("def install_eos_hook():")
-    end = source.index("\ndef _cancel_idle_release(", start)
-    block = source[start:end]
+    for queue_id in ("qobuz:202", ""):
+        for rejected_epoch in (None, 41):
+            ticket, coordinator, events = _run_qobuz_eos(queue_id, observed_epoch=rejected_epoch)
+            assert events == []
+            assert coordinator.current_ticket() is ticket
+        _, coordinator, events = _run_qobuz_eos(queue_id, superseded=True)
+        assert events == []
+        assert coordinator.current_ticket().recording_id == "new-owner"
 
-    assert "_qobuz_playback_is_active()" in block
-    assert "_qobuz_active_queue_id()" in block
-    assert '_invalidate_qobuz_playback("qobuz-queue-eos")' in block
-    assert "Queued Qobuz EOS advancing shared queue" in block
-    assert "Direct Qobuz proof EOS observed" in block
-    assert "play_next_track()" in block
-    assert "player.stop()" in block
+    ticket, coordinator, events = _run_qobuz_eos("qobuz:202")
+    assert events == [
+        ("original",), ("stop",), ("invalidate", "qobuz-queue-eos"), ("advance", ticket),
+    ]
+    assert events[-1][1] is ticket
+    assert coordinator.current_ticket() is ticket
 
-    assert (
-        block.index("original(*args, **kwargs)")
-        < block.index("if _qobuz_playback_is_active():")
-    )
+    ticket, coordinator, events = _run_qobuz_eos("")
+    assert events == [
+        ("stop",), ("invalidate", "qobuz-direct-eos"), ("reset_idle",), ("release", 1),
+    ]
+    assert coordinator.current_ticket() is None
+    assert not coordinator.is_current(ticket)
 
 
 def test_q4_resolver_refreshes_only_ephemeral_cmaf_before_delivery():

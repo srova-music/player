@@ -18,6 +18,7 @@ sys.path.insert(
 
 import backend.tidal as tidal_mod
 from backend.tidal import TidalBackend
+from time_machine_coordinator import Origin, PlaybackCoordinator
 
 
 def _load_main_functions(names, namespace):
@@ -312,6 +313,9 @@ def test_tidal_resolution_requires_queue_identity_and_consumes_once():
 
 def test_radio_standby_cancels_start_before_stop_and_idle_reset():
     events = []
+    coordinator = PlaybackCoordinator()
+    ticket = coordinator.begin_other(Origin.RADIO, "id:test")
+    assert coordinator.set_paused_if_current(ticket, True)
 
     class _Player:
         def is_playing(self):
@@ -330,6 +334,8 @@ def test_radio_standby_cancels_start_before_stop_and_idle_reset():
             "logger": _quiet_logger(),
             "_RADIO_START_LOCK": threading.Lock(),
             "_RADIO_START_TOKEN": 41,
+            "_TM_COORDINATOR": coordinator,
+            "Origin": Origin,
             "_RADIO_STARTING": True,
             "APP_INSTANCE": SimpleNamespace(player=_Player()),
             "RADIO_MODE": True,
@@ -373,6 +379,7 @@ def test_radio_standby_cancels_start_before_stop_and_idle_reset():
         "cleared": True,
         "result": "idle",
     }
+    assert coordinator.current_ticket() is None
     assert namespace["_RADIO_START_TOKEN"] == 42
     assert namespace["_RADIO_STARTING"] is False
     assert namespace["PAUSED_PLAYBACK_POSITION"] == 0.0
@@ -389,10 +396,13 @@ def test_radio_standby_cancels_start_before_stop_and_idle_reset():
 
 def test_cancelled_radio_token_cannot_prepare_audio():
     audio_preparation = []
+    coordinator = PlaybackCoordinator()
+    ticket = coordinator.begin_other(Origin.RADIO, "id:test")
 
     namespace = _load_main_functions(
         (
             "_cancel_pending_radio_start",
+            "_radio_station_key",
             "play_radio_station",
         ),
         {
@@ -400,12 +410,11 @@ def test_cancelled_radio_token_cannot_prepare_audio():
             "logger": _quiet_logger(),
             "_RADIO_START_LOCK": threading.Lock(),
             "_RADIO_START_TOKEN": 7,
+            "_TM_COORDINATOR": coordinator,
+            "Origin": Origin,
             "_RADIO_STARTING": True,
             "APP_INSTANCE": SimpleNamespace(
                 player=SimpleNamespace()
-            ),
-            "_radio_station_key": (
-                lambda station: str(station.get("id") or "")
             ),
             "_require_audio_output_for_playback": (
                 lambda reason: audio_preparation.append(reason)
@@ -423,9 +432,11 @@ def test_cancelled_radio_token_cannot_prepare_audio():
         },
         token=7,
         reason="queued Radio start",
+        _tm_ticket=ticket,
     )
 
     assert result is False
+    assert coordinator.current_ticket() is ticket
     assert namespace["_RADIO_START_TOKEN"] == 8
     assert namespace["_RADIO_STARTING"] is False
     assert audio_preparation == []

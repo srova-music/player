@@ -1,0 +1,367 @@
+/* TM-ENG-5: extension of existing V2.1 Play Queue language, not a second player. */
+/* TLR-UI-FINAL-1 B4: the desktop/tablet/landscape page header ends at
+   75px while the accepted sticky TLR offset is 80px. Reserve the measured
+   5px runway in the TLR view so the newest row is never behind Find when
+   document scrolling has reached its minimum (scrollY=0). */
+#tlrView { padding: 5px 0 160px !important; overflow-x: hidden; }
+#tlrView > .tlrStickyHeader > .tlrBar { position: sticky; top: 0; z-index: 60; display: flex; align-items: center; gap: 8px; padding: 12px 20px; background: #090909; border-bottom: 1px solid var(--srova-border); box-sizing: border-box; }
+#tlrView > .tlrStickyHeader > .tlrBar > .queueHeaderTitle { order: 0 !important; flex: 1 1 100% !important; width: auto; margin: 0 !important; color: var(--srova-gold); }
+#tlrView .tlrStats { order: 2; flex: 1 0 100%; font-family: var(--srova-body); font-size: 12px; color: var(--srova-muted); }
+#tlrView .tlrCapacityMeter { order: 3; flex: 1 1 110px; height: 5px; background: #2a2a2a; display: flex; overflow: hidden; min-width: 90px; }
+#tlrView .tlrMeterKept { background: var(--srova-gold); height: 100%; transition: width .15s; }
+#tlrView .tlrMeterUnkept { background: var(--srova-cyan); height: 100%; transition: width .15s; }
+#tlrView .tlrGoldText { color: var(--srova-gold); }
+#tlrView .tlrCyanText { color: var(--srova-cyan); }
+#tlrView .tlrKeepAll { order: 4; color: var(--srova-gold); white-space: nowrap; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; }
+#tlrView .tlrKeepAll input { accent-color: var(--srova-gold); width: 17px; height: 17px; }
+#tlrView .tlrBar .queueCtrlBtn { order: 5 !important; }
+#tlrView .tlrUpdatesOff { order: 6; font-family: var(--srova-body); font-size: 11px; color: var(--srova-muted); border: 1px solid var(--srova-gold-dim); padding: 4px 8px; white-space: nowrap; }
+#tlrView .tlrUpdatesOff[hidden] { display: none !important; }
+#tlrView .tlrOptionsBtn { min-width: 38px !important; }
+#tlrView .tlrOptionsPanel { position: absolute; right: 14px; top: calc(100% - 1px); z-index: 80; background: #101010; border: 1px solid var(--srova-border-s); box-shadow: 0 14px 36px rgba(0,0,0,.7); padding: 14px; width: min(320px, calc(100vw - 30px)); display: flex; gap: 8px; flex-wrap: wrap; }
+#tlrView .tlrOptionsHeading { flex: 1 0 100%; color: var(--srova-gold); font-size: 12px; letter-spacing: .04em; margin-top: 6px; }
+#tlrView .tlrCapacityOption[aria-pressed="true"] { border-color: var(--srova-gold) !important; color: var(--srova-gold); }
+#tlrView .tlrFindPanel { padding: 12px 24px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: #0b0b0b; border-bottom: 1px solid var(--srova-border); }
+#tlrView .tlrFindInput { flex: 1 1 220px; min-width: 125px; margin: 0; }
+#tlrView .tlrFindStep { min-height: 36px !important; }
+#tlrView .tlrFindStatus { color: var(--srova-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+#tlrView .tlrEmpty { padding: 44px 24px; text-align: center; font-family: var(--srova-body); color: var(--srova-muted); line-height: 1.8; }
+#tlrView .tlrRow { display: grid !important; grid-template-columns: 44px minmax(0,1fr) auto 40px 36px 40px !important; gap: 12px !important; min-height: 74px; padding: 10px 24px !important; }
+#tlrView .tlrRow .queueDuration { padding: 0 !important; }
+#tlrView .tlrRow.queueRowPlaying { padding-left: 22px !important; }
+#tlrView .tlrAlbum, #tlrView .tlrTrackQuality { font-family: var(--srova-body); color: var(--srova-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#tlrView .tlrTrackQuality { color: var(--srova-muted); }
+#tlrView .tlrTrackQuality[hidden], #tlrView .tlrUnavailable[hidden] { display: none; }
+#tlrView .tlrUnavailable { color: var(--srova-gold-light); font-size: 11px; }
+#tlrView .tlrKeepButton { border: 0; background: transparent; color: var(--srova-gold); min-width: 40px; min-height: 40px; display: inline-flex; justify-content: center; align-items: center; cursor: pointer; }
+#tlrView .tlrKeepButton svg { width: 23px; height: 23px; fill: none; }
+#tlrView .tlrKeepButton.is-kept svg { fill: currentColor; }
+#tlrView .tlrKeepButton.is-kept { color: var(--srova-gold-light); }
+#tlrView .tlrDragHandle { touch-action: none !important; }
+/* TLR: preserve destination feedback and use the Play Queue floating-row paint. */
+#tlrView .tlrRow.tlrDropTarget {
+  outline: 1px dashed var(--srova-gold);
+  outline-offset: -1px;
+  background: rgba(201,168,76,.07) !important;
+}
+#tlrView .tlrRow.tlrRowDragging,
+#tlrView .tlrRow.tlrKeyboardMoved {
+  background: rgba(201,168,76,.095) !important;
+  box-shadow: inset 3px 0 0 var(--srova-gold),
+              inset 0 0 0 1px rgba(201,168,76,.38) !important;
+}
+/* Reserve the original recording slot while its real row is lifted.
+   Unlike Queue's moving placeholder, this slot remains a no-op drop target. */
+#tlrView .tlrDragPlaceholder {
+  box-sizing: border-box !important;
+  pointer-events: auto !important;
+}
+
+#tlrView .tlrRow.is-queue-dragging {
+  background: linear-gradient(rgba(201,168,76,.095),
+                              rgba(201,168,76,.095)), #101010 !important;
+}
+
+#tlrView .tlrRow.is-queue-dragging,
+#tlrView .tlrRow.is-queue-dragging * {
+  pointer-events: none !important;
+}
+
+#tlrView .tlrDragHandle.tlrDragging {
+  cursor: grabbing !important;
+  border-color: var(--srova-gold-light) !important;
+  background: rgba(201,168,76,.18) !important;
+}
+#tlrView .tlrRow.tlrFindMatch { background: rgba(201,168,76,.06) !important; }
+#tlrView .tlrRow.tlrFindCurrent { box-shadow: inset 0 0 0 1px var(--srova-gold-dim); }
+#tlrView .tlrRow:focus-visible, #tlrView button:focus-visible { outline: 2px solid var(--srova-gold-light) !important; outline-offset: -2px; }
+#queueBtn .tlrNavigationMonogram { display: block; width: 38px; height: 38px; object-fit: contain; flex: none; pointer-events: none; }
+.tlrModal .tlrReplaceSelect { width: 100%; max-width: 100%; margin-top: 12px; }
+@media (max-width: 820px) { #tlrView > .tlrStickyHeader > .tlrBar { padding: 10px 12px; } #tlrView .tlrFindPanel { padding: 10px 12px; } #tlrView .tlrRow { padding: 9px 12px !important; gap: 8px !important; } }
+@media (max-width: 600px) {
+  #tlrView > .tlrStickyHeader > .tlrBar > .queueHeaderTitle { flex-basis: calc(100% - 60px) !important; }
+  #tlrView .tlrBar .queueCtrlBtn { min-height: 40px !important; }
+  #tlrView .tlrRow { grid-template-columns: 42px minmax(0,1fr) 40px 36px 40px !important; }
+  #tlrView .tlrRow > .queueDuration { display: none !important; }
+  #tlrView .tlrRow .queueThumb { width: 42px !important; height: 42px !important; }
+  #tlrView .tlrFindInput { flex-basis: 100%; }
+  #tlrView .tlrFindStep { flex: 1 1 auto; }
+}
+@media (orientation: landscape) and (max-height: 520px) { #tlrView > .tlrStickyHeader > .tlrBar { position: relative; } }
+
+#tlrView .tlrBar button svg, #tlrView .tlrRow button svg, #queueBtn svg { display: block; flex: none; }
+
+/* V2.1 paints its Queue icon with ::after; suspend it only when monogram replaces that destination. */
+header > #queueBtn.tlrDestination::after { content: none !important; display: none !important; }
+header > #queueBtn.tlrDestination .tlrNavigationMonogram { display: block !important; width: 38px !important; height: 38px !important; max-width: none !important; max-height: none !important; position: relative; z-index: 2; }
+
+/* TLR-BTN-01: approved crown optical scaling.
+   Keep the original 38px layout and button hit area. */
+header > #queueBtn.tlrDestination .tlrNavigationMonogram {
+  transform: scale(0.90) !important;
+  transform-origin: 50% 50% !important;
+}
+@media (max-width: 640px) and (orientation: portrait) {
+  header > #queueBtn.tlrDestination .tlrNavigationMonogram {
+    transform: scale(0.85) !important;
+  }
+}
+
+
+/* Match the accepted V2.1 Queue Back position rather than adding a left-hand row. */
+#tlrView > .tlrStickyHeader > .tlrBar { position: sticky !important; }
+#tlrView > .tlrStickyHeader > .tlrBar > .queueHeaderTitle { order: 1 !important; padding-right: 52px !important; min-height: 32px !important; box-sizing: border-box !important; }
+#tlrView > .tlrStickyHeader > .tlrBar > .queueBackBtn {
+  position: absolute !important; top: 14px !important; right: 20px !important;
+  left: auto !important; bottom: auto !important; z-index: 20 !important;
+  order: initial !important; width: 32px !important; height: 32px !important;
+  min-width: 32px !important; max-width: 32px !important; flex: 0 0 auto !important;
+  margin: 0 !important; padding: 4px !important; display: inline-flex !important;
+  align-items: center !important; justify-content: center !important; transform: none !important;
+}
+@media (max-width: 640px) and (orientation: portrait) {
+  #tlrView > .tlrStickyHeader > .tlrBar { top: 91px !important; z-index: 90 !important; }
+  #tlrView > .tlrStickyHeader > .tlrBar > .queueBackBtn { right: 16px !important; }
+}
+
+/* Clip horizontal spill without creating a new vertical scrolling ancestor:
+   sticky offsets must refer to the real page/header, as in V2.1 Queue. */
+#tlrView { overflow-x: clip !important; overflow-y: visible !important; }
+
+/* TLR-FE-STICKY-1: complete toolbar and Find stay together. */
+#tlrView > .tlrStickyHeader {
+  position: sticky !important;
+  top: 80px !important;
+  z-index: 90 !important;
+  isolation: isolate;
+  background: #090909;
+  box-sizing: border-box;
+  max-width: 100%;
+}
+/* TLR-FE-STICKY-1: hide recording rows crossing the
+   intentional header-to-sticky offset. This backing
+   does not alter toolbar geometry or scroll behaviour. */
+#tlrView > .tlrStickyHeader::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -36px;
+  height: 36px;
+  background: #090909;
+  pointer-events: auto;
+  z-index: 0;
+}
+#tlrView > .tlrStickyHeader > .tlrBar,
+#tlrView > .tlrStickyHeader > .tlrFindPanel {
+  position: relative !important;
+  z-index: 1 !important;
+}
+
+#tlrView > .tlrStickyHeader > .tlrBar {
+  position: relative !important;
+  top: auto !important;
+  z-index: auto !important;
+}
+#tlrView > .tlrStickyHeader > .tlrFindPanel {
+  position: relative;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+}
+@media (max-width: 640px) and (orientation: portrait) {
+  /* The mobile portrait header already meets the 91px sticky offset. */
+  #tlrView { padding-top: 0 !important; }
+  #tlrView > .tlrStickyHeader {
+    top: 91px !important;
+  }
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  #tlrView > .tlrStickyHeader {
+    top: 80px !important;
+  }
+  #tlrView > .tlrStickyHeader > .tlrBar {
+    padding: 6px 12px !important;
+    gap: 4px 8px !important;
+  }
+  #tlrView > .tlrStickyHeader > .tlrBar > .queueHeaderTitle {
+    min-height: 24px !important;
+    line-height: 1.15 !important;
+  }
+  #tlrView .tlrStats {
+    font-size: 11px;
+  }
+  #tlrView .tlrBar .queueCtrlBtn {
+    min-height: 32px !important;
+  }
+  #tlrView > .tlrStickyHeader > .tlrFindPanel {
+    padding: 6px 12px !important;
+    gap: 4px 6px;
+  }
+  #tlrView .tlrFindInput {
+    flex: 1 1 175px;
+    min-width: 110px;
+  }
+  #tlrView .tlrFindStep {
+    min-height: 32px !important;
+    padding: 0 8px !important;
+  }
+}
+
+/* TLR-FE-POLISH-2 E1 — UNIFIED AMBIENT GOLD GLOW.
+   One authoritative colour and opacity for every TLR aura.
+   Geometry differs only to suit the illuminated surface.
+   Gold trim, artwork frames, focus and control bevels are
+   structural styling and are deliberately independent. */
+:root {
+  --tlr-glow-gold: rgba(201, 168, 76, 0.24);
+}
+
+/* TLR page-context aura: glow behind the existing thin
+   leather-band trim. Never introduce a second bright inset edge. */
+body.tlrViewing > header::before,
+body.tlrPlaybackOrigin > header::before {
+  border-bottom-color: rgba(201,168,76,.46) !important;
+  box-shadow:
+    0 14px 34px rgba(0,0,0,.50),
+    0 4px 30px var(--tlr-glow-gold),
+    0 4px 86px var(--tlr-glow-gold),
+    inset 0 1px 0 rgba(255,232,170,.075),
+    inset 0 -1px 0 rgba(201,168,76,.08) !important;
+}
+body.tlrViewing #playerBar:not(.hidden),
+body.tlrPlaybackOrigin #playerBar:not(.hidden) {
+  border-top-color: rgba(201,168,76,.46) !important;
+  box-shadow:
+    0 -20px 48px rgba(0,0,0,.62),
+    0 -4px 30px var(--tlr-glow-gold),
+    0 -4px 86px var(--tlr-glow-gold),
+    inset 0 1px 0 rgba(255,232,170,.075),
+    inset 0 -1px 0 rgba(0,0,0,.86) !important;
+}
+
+/* Playback-origin mnemonic: independent of the current page.
+   The authoritative transport owns this state, including while paused. */
+body.tlrPlaybackOrigin #playerBar:not(.hidden) #playerArt {
+  box-shadow:
+    0 0 0 1px rgba(240,210,122,.58),
+    0 0 12px var(--tlr-glow-gold),
+    0 0 23px var(--tlr-glow-gold) !important;
+}
+/* TLR-FE-POLISH-2 UI-02:
+   Strengthen only the authenticated TLR playback-origin hero halo.
+   Preserve artwork layout, dimensions and owner gating. */
+body.tlrPlaybackOrigin #srovaGateway #srovaGatewayLogo {
+  border-color: rgba(240,210,122,.52) !important;
+  box-shadow:
+    0 0 0 1px rgba(0,0,0,.88),
+    0 42px 110px rgba(0,0,0,.62),
+    0 0 30px var(--tlr-glow-gold),
+    0 0 86px var(--tlr-glow-gold) !important;
+}
+
+/* TLR-FE-POLISH-2 UI-01:
+   Preserve the raised Queue/TLR header control in navigation-active
+   and physically pressed states. Keep the active class and crown intact. */
+header > #queueBtn:is(.active, :active) {
+  border: 1px solid rgba(245, 210, 122, 0.105) !important;
+  background: linear-gradient(145deg,
+    #171718 0%,
+    var(--srova-control-face-flat, #141415) 42%,
+    var(--srova-control-face-flat-2, #101011) 100%) !important;
+  box-shadow:
+    0 4px 7px rgba(0, 0, 0, 0.66),
+    0 1px 1px rgba(0, 0, 0, 0.82),
+    0 0 8px rgba(0, 0, 0, 0.48),
+    inset 1px 1px 1px rgba(255, 244, 202, 0.038),
+    inset -1px -1px 1px rgba(0, 0, 0, 0.42) !important;
+  transform: translateZ(0) !important;
+}
+header > #queueBtn:is(.active, :active)::before {
+  background: linear-gradient(145deg,
+    rgba(255, 244, 202, 0.145) 0%,
+    rgba(212, 175, 55, 0.075) 26%,
+    rgba(255, 255, 255, 0.012) 48%,
+    rgba(0, 0, 0, 0.48) 74%,
+    rgba(0, 0, 0, 0.90) 100%) !important;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.86),
+    0 0 8px rgba(0, 0, 0, 0.50) !important;
+}
+header > #queueBtn:is(.active, :active)::after {
+  -webkit-text-stroke-color:
+    var(--srova-control-gold-2, #F5D27A) !important;
+  opacity: 0.92 !important;
+  filter:
+    drop-shadow(0 1px 0 rgba(255, 245, 198, 0.14))
+    drop-shadow(0 1px 1px rgba(0, 0, 0, 0.96))
+    drop-shadow(0 0 3px rgba(212, 175, 55, 0.18)) !important;
+}
+
+/* Retain the accepted raised hover response, even on the active page. */
+header > #queueBtn:is(.active, :active):hover {
+  border: 1px solid rgba(245, 210, 122, 0.24) !important;
+  background: linear-gradient(145deg,
+    #19191A 0%, #151516 43%, #101011 100%) !important;
+  box-shadow:
+    0 5px 8px rgba(0, 0, 0, 0.68),
+    0 1px 1px rgba(0, 0, 0, 0.84),
+    0 0 13px rgba(212, 175, 55, 0.10),
+    0 0 26px rgba(212, 175, 55, 0.030),
+    inset 1px 1px 1px rgba(255, 244, 202, 0.052),
+    inset -1px -1px 1px rgba(0, 0, 0, 0.46) !important;
+  transform: translateY(-0.25px) translateZ(0) !important;
+}
+header > #queueBtn:is(.active, :active):hover::before {
+  background: linear-gradient(145deg,
+    rgba(255, 244, 202, 0.20) 0%,
+    rgba(245, 210, 122, 0.13) 25%,
+    rgba(255, 255, 255, 0.018) 48%,
+    rgba(0, 0, 0, 0.47) 75%,
+    rgba(0, 0, 0, 0.89) 100%) !important;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.86),
+    0 0 12px rgba(212, 175, 55, 0.080) !important;
+}
+header > #queueBtn:is(.active, :active):hover::after {
+  -webkit-text-stroke-color: #F8DA86 !important;
+  opacity: 1 !important;
+  filter:
+    drop-shadow(0 1px 0 rgba(255, 248, 210, 0.22))
+    drop-shadow(0 1px 1px rgba(0, 0, 0, 0.96))
+    drop-shadow(0 0 5px rgba(245, 210, 122, 0.30)) !important;
+}
+
+/* TLR-FE-POLISH-2 UI-04:
+   A persistent visual On indicator, driven solely by the
+   authoritative collection setting when the options popup opens.
+   Off retains the ordinary queue-control appearance.
+   Keyboard focus styling for Off remains available. */
+#tlrView .tlrOptionsPanel .tlrAutoOption[aria-pressed="true"] {
+  outline: 2px solid rgba(240,210,122,.86) !important;
+  outline-offset: -2px !important;
+  border-color: rgba(240,210,122,.72) !important;
+  color: var(--srova-gold-light) !important;
+}
+
+/* TMFINAL5-MP-OVERFLOW-1:
+   Browser-qualified Mobile Portrait summary-row layout.
+   Reuses the original button and existing flex toolbar. */
+@media (max-width: 640px) and (orientation: portrait) {
+  #tlrView > .tlrStickyHeader > .tlrBar {
+    row-gap: 6px !important;
+  }
+  #tlrView > .tlrStickyHeader > .tlrBar > .tlrStats {
+    order: 2 !important;
+    flex: 0 0 calc(100% - 64px) !important;
+    min-width: 0 !important;
+  }
+  #tlrView > .tlrStickyHeader > .tlrBar > .tlrOptionsBtn {
+    order: 2 !important;
+    flex: 0 0 40px !important;
+    margin-left: auto !important;
+  }
+  #tlrView > .tlrStickyHeader > .tlrBar > .tlrCapacityMeter {
+    flex: 1 1 60% !important;
+  }
+}

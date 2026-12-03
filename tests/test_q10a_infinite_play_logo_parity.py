@@ -145,32 +145,24 @@ def test_q10a_js_cache_token_is_bumped():
     )
 
 
-def test_q10a_infinite_play_provider_change_is_guarded_only_while_playing():
+def test_q9_automatic_infinite_play_has_no_manual_provider_guard():
+    # Q9 replaces manual Infinite Play provider selection with
+    # backend-owned automatic provider memory.
     save = UI[
         UI.index("function saveQ9dProviderPreference("):
         UI.index("function buildQ9dProviderSelector(")
     ]
 
-    assert 'featureKey === "infinite_play"' in save
-    assert "playing" in save
-    assert "playerHasActiveMedia" not in save
+    assert 'featureKey === "infinite_play"' not in save
+    assert 'featureKey !== "automix"' in save
+    assert '"Pause playback to change Infinite Play provider."' not in save
+    assert '"Stop playback to change Infinite Play provider."' not in save
 
-    assert (
-        '"Pause playback to change Infinite Play provider."'
-        in save
-    )
-    assert (
-        '"Stop playback to change Infinite Play provider."'
-        not in save
-    )
-    assert "showQueueActionToast(" in save
-
-    # Auto-Mix continues using the same shared save path without
-    # acquiring the Infinite Play playback guard.
-    assert (
-        'featureKey === "automix" && playing'
-        not in save
-    )
+    # The surviving provider selector save path remains operative
+    # for its supported settings, including Auto-Mix.
+    assert "q9dProviderSaveInFlight[featureKey]" in save
+    assert "syncQ9dProviderSelectors();" in save
+    assert 'featureKey === "automix" && playing' not in save
 
 
 def test_q10a_provider_guard_syncs_immediately_on_pause_resume_and_status():
@@ -193,36 +185,26 @@ def test_q10a_provider_guard_syncs_immediately_on_pause_resume_and_status():
     assert "syncQ9dProviderSelectors();" in poll
 
 
-def test_q10a_infinite_play_selector_has_clickable_grey_guard_state():
+def test_q9_automatic_infinite_play_has_no_legacy_selector_lock():
+    # Q9 removed the manual Infinite Play provider selector.
+    # Its effective provider is reported by runtime status.
     sync = UI[
         UI.index("function syncQ9dProviderSelectors("):
         UI.index("function saveQ9dProviderPreference(")
     ]
 
-    assert 'featureKey === "infinite_play"' in sync
-    assert "playing" in sync
-    assert "playerHasActiveMedia" not in sync
-    assert "q9dProviderSelectorPlaybackLocked" in sync
+    assert 'featureKey === "infinite_play"' not in sync
+    assert "syncQ9dProviderSelectors" in UI
     assert '"aria-disabled"' in sync
 
-    css = (
-        ROOT / "src/ui_web/srova.css"
-    ).read_text(encoding="utf-8")
+    visibility = UI[
+        UI.index("function shouldShowInfinitePlayUi("):
+        UI.index("function syncPlayerInfinitePlayPhoneTrayPlacement(")
+    ]
 
-    marker = (
-        ".q9dProviderSelectorRow."
-        "q9dProviderSelectorPlaybackLocked"
-    )
-
-    assert marker in css
-    locked_css = css[css.index(marker):]
-
-    assert "grayscale(1)" in locked_css
-    assert "cursor: not-allowed !important;" in locked_css
-
-    # The control must still receive clicks so the save guard can
-    # show its explanatory toast.
-    assert "pointer-events: none" not in locked_css[:900]
+    assert "status.infinite_play_effective_provider" in visibility
+    assert "playerBarActivePlaybackSource === effectiveProvider" in visibility
+    assert "currentStreamingProvider === effectiveProvider" in visibility
 
 
 def test_q10a_guard_cache_tokens_are_current():

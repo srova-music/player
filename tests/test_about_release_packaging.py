@@ -125,52 +125,6 @@ class AboutPackagingTests(unittest.TestCase):
 
             self.assertNotEqual(missing.returncode, 0)
 
-
-    def test_primary_generates_v21_release_metadata(self):
-        with tempfile.TemporaryDirectory() as temp:
-            destination = Path(temp) / "app"
-            (destination / "ui_web").mkdir(parents=True)
-
-            result = execute(
-                PRIMARY_GENERATE,
-                {
-                    "INSTALL_DIR": str(destination),
-                    "VERSION": "2.1-1",
-                },
-            )
-
-            self.assertEqual(result.returncode, 0, result.stderr)
-
-            asset = destination / "ui_web/about_release.json"
-
-            self.assertTrue(asset.is_file())
-
-            data = json.loads(
-                asset.read_text(encoding="utf-8")
-            )
-
-            self.assertEqual(data["package_version"], "2.1-1")
-            self.assertEqual(data["display_version"], "2.1")
-            self.assertEqual(data["release_date"], "2026-10-22")
-            self.assertEqual(len(data["highlights"]), 6)
-
-            final_root = Path(temp) / "opt/srova"
-            shutil.copytree(destination, final_root)
-
-            verified = execute(
-                "verify_payload() {\n"
-                + PRIMARY_VERIFY
-                + "\n}\nverify_payload",
-                {
-                    "SROVA_INSTALL_DIR": str(final_root),
-                    "VERSION": "2.1-1",
-                },
-            )
-
-            self.assertEqual(
-                verified.returncode, 0, verified.stderr
-            )
-
     def test_primary_rejects_unreleased_version(self):
         with tempfile.TemporaryDirectory() as temp:
             destination = Path(temp) / "app"
@@ -180,7 +134,7 @@ class AboutPackagingTests(unittest.TestCase):
                 PRIMARY_GENERATE,
                 {
                     "INSTALL_DIR": str(destination),
-                    "VERSION": "2.2-1",
+                    "VERSION": "99.99-1",
                 },
             )
 

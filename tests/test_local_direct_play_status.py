@@ -100,7 +100,12 @@ def prepare_direct_play(monkeypatch, tmp_path, queue, queue_index=0):
         _file_uri,
         _audio_ready=False,
         playback_meta=None,
+        *,
+        _tm_ticket=None,
     ):
+        assert isinstance(_tm_ticket, backend.PlaybackTicket), (
+            "Scheduled playback must retain its generation ticket"
+        )
         backend._set_local_playback_context(playback_meta or {})
         return False
 

@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+import threading
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -73,9 +74,21 @@ def test_alsa_reservation_retry_idle_add_runs_once(monkeypatch):
 
 class _FakeRustCore:
     def __init__(self, rc, last_error=""):
+        self._call_lock = threading.RLock()
         self._rc = int(rc)
         self._last_error = str(last_error)
+        self.available = True
         self.calls = []
+        self.preferred_formats = []
+        self.spectrum_calls = []
+
+    def set_preferred_output_format(self, format_name=None):
+        self.preferred_formats.append(format_name)
+        return 0
+
+    def set_spectrum_enabled(self, enabled):
+        self.spectrum_calls.append(enabled)
+        return True
 
     def set_output(self, driver, device_id, buffer_us=0, latency_us=0, exclusive=False):
         self.calls.append(
@@ -107,6 +120,10 @@ def _make_switch_adapter(rc, last_error=""):
     adapter.alsa_latency_time = 2000
     adapter.exclusive_lock_mode = True
     adapter._alsa_reservation = None
+    adapter._rust_spectrum_requested = False
+    adapter._rust_spectrum_enabled = False
+    adapter._viz_spectrum_queue = []
+    adapter._viz_trace_enabled = False
     return adapter
 
 
@@ -126,6 +143,8 @@ def test_apply_output_switch_alsa_exclusive_success_skips_reservation():
     assert adapter.output_error is None
     assert reservation_calls == []
     assert release_calls == []
+    assert adapter._rust.preferred_formats == [None]
+    assert adapter._rust.spectrum_calls == [False]
     assert adapter._rust.calls == [
         {
             "driver": "ALSA",
@@ -201,6 +220,10 @@ def test_apply_output_switch_alsa_exclusive_retry_failure_restores_previous_outp
     assert adapter.output_state == "active"
     assert adapter.output_error is None
     assert adapter._output_switch_restore is None
+    assert reservation_calls == [("ALSA", "hw:2,0", 2)]
+    assert [call["device_id"] for call in adapter._rust.calls] == ["hw:2,0", "hw:2,0"]
+    assert adapter._rust.preferred_formats == [None, None]
+    assert adapter._rust.spectrum_calls == [False]
 
 
 def test_read_active_alsa_hw_details_prefers_running_substream(tmp_path):

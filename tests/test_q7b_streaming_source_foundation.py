@@ -221,7 +221,9 @@ assert.strictEqual(
     )
 
 
-def test_q7b_infinite_play_remains_tidal_only_after_source03_split():
+def test_q9_infinite_play_follows_effective_streaming_provider():
+    # Q7B's original TIDAL-only requirement was superseded by
+    # accepted Q9 provider-aware Infinite Play.
     fn = function_source("shouldShowInfinitePlayUi")
 
     run_node(
@@ -231,6 +233,9 @@ let playerHasActiveMedia = false;
 let playerBarActivePlaybackSource = "";
 let currentSourceSection = "streaming";
 let currentStreamingProvider = "tidal";
+let lastKnownPlaybackStatus = {
+    infinite_play_effective_provider: "tidal"
+};
 """
         + fn
         + """
@@ -239,8 +244,14 @@ assert.strictEqual(shouldShowInfinitePlayUi(true), true);
 currentStreamingProvider = "qobuz";
 assert.strictEqual(shouldShowInfinitePlayUi(true), false);
 
+lastKnownPlaybackStatus.infinite_play_effective_provider = "qobuz";
+assert.strictEqual(shouldShowInfinitePlayUi(true), true);
+
 playerHasActiveMedia = true;
 playerBarActivePlaybackSource = "qobuz";
+assert.strictEqual(shouldShowInfinitePlayUi(true), true);
+
+lastKnownPlaybackStatus.infinite_play_effective_provider = "tidal";
 assert.strictEqual(shouldShowInfinitePlayUi(true), false);
 
 playerBarActivePlaybackSource = "tidal";

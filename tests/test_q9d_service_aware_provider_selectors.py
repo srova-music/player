@@ -8,12 +8,37 @@ INDEX = (ROOT / "src/ui_web/index.html").read_text(encoding="utf-8")
 BACKEND = (ROOT / "src/main_headless.py").read_text(encoding="utf-8")
 
 
-def test_q9d_has_two_independent_saved_provider_values():
-    assert 'var q9dInfinitePlayProvider = "tidal";' in UI
-    assert 'var q9dAutoMixProvider = "tidal";' in UI
 
-    assert '"infinite_play_provider"' in BACKEND
+def _q9d_function(name):
+    import re
+
+    match = re.search(
+        rf"(?m)^function\s+{re.escape(name)}\s*\(",
+        UI,
+    )
+
+    assert match is not None, name
+
+    following = re.search(
+        r"(?m)^function\s+[A-Za-z_$][\w$]*\s*\(",
+        UI[match.end():],
+    )
+
+    end = (
+        match.end() + following.start()
+        if following is not None
+        else len(UI)
+    )
+
+    return UI[match.start():end]
+
+
+def test_q9d_retained_manual_provider_preferences():
+    assert 'var q9dAutoMixProvider = "tidal";' in UI
+    assert "q10cPlaylistMaintenanceProvider" in UI
     assert '"automix_provider"' in BACKEND
+    assert '"playlist_maintenance_provider"' in BACKEND
+    assert "q9dInfinitePlayProvider" not in UI
 
 
 def test_q9d_selector_is_dual_auth_only():
@@ -58,14 +83,16 @@ def test_q9d_selector_orientation_is_tidal_left_qobuz_right():
         compact.index(qobuz_marker)
     )
 
-def test_q9d_uses_existing_provider_setting_endpoints():
+def test_q9d_manual_provider_endpoints_exclude_infinite_play():
     block = UI[
         UI.index("function q9dProviderSettingsEndpoint("):
-        UI.index("function syncQ9dProviderSelectors(")
+        UI.index("function syncQ9dProviderSelectors()")
     ]
 
-    assert '"/api/settings/infinite-play"' in block
     assert '"/api/settings/automix"' in block
+    assert '"/api/settings/playlist-maintenance"' in block
+    assert '"/api/settings/infinite-play"' not in block
+    assert "return null;" in block
 
 
 def test_q9d_provider_save_posts_only_provider_configuration():
@@ -82,24 +109,20 @@ def test_q9d_provider_save_posts_only_provider_configuration():
     assert "/api/infinite-play/refill" not in block
 
 
-def test_q9d_both_feature_sections_get_provider_selector():
-    automix = UI[
-        UI.index("function buildAutoMixSection("):
-        UI.index("function buildInfinitePlaySection(")
-    ]
-
-    infinite = UI[
-        UI.index("function buildInfinitePlaySection("):
-        UI.index("function normalizeTidalInfinitePlayMode(")
-    ]
+def test_q9d_infinite_play_selector_removed():
+    automix = _q9d_function("buildAutoMixSection")
+    infinite = _q9d_function("buildInfinitePlaySection")
 
     assert 'buildQ9dProviderSelector(' in automix
     assert '"automix"' in automix
-    assert '"Auto-Mix provider"' in automix
 
-    assert 'buildQ9dProviderSelector(' in infinite
-    assert '"infinite_play"' in infinite
-    assert '"Infinite Play provider"' in infinite
+    assert 'buildQ9dProviderSelector(' not in infinite
+    assert '"Infinite Play provider"' not in infinite
+
+    assert (
+        "Pause playback to change Infinite Play provider."
+        not in UI
+    )
 
 
 def test_q9d_saved_provider_not_overwritten_by_single_provider_fallback():
@@ -162,20 +185,12 @@ def test_q9d_backend_saved_effective_separation_remains_present():
         in BACKEND
     )
 
-def test_q9d_infinite_play_copy_is_provider_neutral():
-    block = UI[
-        UI.index("function buildInfinitePlaySection("):
-        UI.index("function normalizeTidalInfinitePlayMode(")
-    ]
+def test_q9d_infinite_play_describes_automatic_provider():
+    infinite = _q9d_function("buildInfinitePlaySection")
 
-    assert (
-        "Requires the selected streaming service, Last.fm setup, "
-        "and a playable seed track."
-        in block
-    )
-
-    assert "Requires TIDAL login" not in block
-    assert "playable TIDAL seed track" not in block
+    assert "most recently started streaming service" in infinite
+    assert "an available streaming service" in infinite
+    assert "selected streaming service" not in infinite
 
 
 def test_q9d_auth_status_errors_hide_selector_until_reconfirmed():
@@ -238,43 +253,28 @@ def test_q9d_selector_uses_physical_two_position_switch():
     assert "transform: translateX(28px) !important;" in css_block
     assert ".q9dProviderSelectorLabelActive" in css_block
 
-def test_q9d_provider_selectors_are_inside_section_title_rows():
-    automix = UI[
-        UI.index("function buildAutoMixSection("):
-        UI.index("function buildInfinitePlaySection(")
-    ]
+def test_q9d_automix_selector_remains_in_title_row():
+    automix = _q9d_function("buildAutoMixSection")
+    infinite = _q9d_function("buildInfinitePlaySection")
 
-    infinite = UI[
-        UI.index("function buildInfinitePlaySection("):
-        UI.index("function normalizeTidalInfinitePlayMode(")
-    ]
+    compact = " ".join(automix.split())
 
-    for block, feature in (
-        (automix, '"automix"'),
-        (infinite, '"infinite_play"'),
-    ):
-        compact = " ".join(block.split())
+    selector = compact.index(
+        "titleRow.appendChild( buildQ9dProviderSelector("
+    )
 
-        assert (
-            '"settingsSectionTitle q9dProviderTitleRow"'
-            in compact
-        )
+    title_attach = compact.index(
+        "sec.appendChild(titleRow);"
+    )
 
-        selector = compact.index(
-            "titleRow.appendChild( "
-            "buildQ9dProviderSelector("
-        )
+    description = compact.index(
+        'var desc = document.createElement("div");'
+    )
 
-        title_attach = compact.index(
-            "sec.appendChild(titleRow);"
-        )
+    assert selector < title_attach < description
 
-        description = compact.index(
-            'var desc = document.createElement("div");'
-        )
-
-        assert feature in compact
-        assert selector < title_attach < description
+    assert 'buildQ9dProviderSelector(' not in infinite
+    assert 'sec.appendChild(titleRow);' in infinite
 
 
 def test_q9d_title_row_wraps_cleanly_for_mobile():
